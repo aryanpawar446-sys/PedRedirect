@@ -8,20 +8,21 @@
 #include <unordered_map>
 #include <unordered_set>
 
-MYMOD(net.aryan.pedredirect, PedRedirect, 1.0, Aryan)
+MYMOD(net.aryan.pedredirect, PedRedirect, 1.2, Aryan)
 NEEDGAME(com.rockstargames.gtasa)
 
-// --- Settings (PedRedirect.ini) ---
+// --- Settings ---
 static bool g_EnableRedirect   = true;
 static bool g_EnableMissingLog = true;
 static bool g_LogPedIdeID      = true;
 
 static std::string g_ConfigDir;
 static std::string g_LogFilePath;
+static std::string g_DefaultFallback = "babu";
 
 // --- Data Maps ---
 struct ImgEntry {
-    uint32_t packedOffset;   // (offset & 0x00FFFFFF) | (archiveId << 24)
+    uint32_t packedOffset;
     uint16_t streamingSize;
 };
 
@@ -30,24 +31,32 @@ struct PedInfo {
     std::string finalName;
 };
 
-static std::unordered_map<std::string, std::string> g_RedirectMap;   // orig -> replacement
-static std::unordered_map<std::string, ImgEntry>    g_ImgDffMap;     // dff name (no ext) -> entry
-static std::unordered_map<int, PedInfo>             g_PedIdToInfo;   // peds.ide ID -> names
-static std::unordered_set<std::string>              g_LoggedMissing; // avoid duplicate spam
+static std::unordered_map<std::string, std::string> g_RedirectMap;
+static std::unordered_map<std::string, ImgEntry>    g_ImgDffMap;
+static std::unordered_map<int, PedInfo>             g_PedIdToInfo;
+static std::unordered_set<std::string>              g_LoggedMissing;
 
-// Track active special model request for logging
 static std::string g_CurrSpecialOrig;
 static std::string g_CurrSpecialTarget;
 
-// --- GTA SA Engine Pointers ---
+// --- Engine Pointers ---
 static void** ms_pExtraObjectsDir = nullptr;
 static unsigned int (*FileMgr_OpenFile)(const char*, const char*) = nullptr;
 static int (*FileMgr_Read)(unsigned int, void*, int) = nullptr;
 static int (*FileMgr_CloseFile)(unsigned int) = nullptr;
+static void (*Hud_SetHelpMessage)(const char*, bool, bool, bool) = nullptr;
 
-// --- Utility Functions ---
+// --- Utils ---
 static std::string ToLower(std::string s) {
     for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+static std::string StripDff(std::string s) {
+    s = ToLower(s);
+    if (s.size() > 4 && s.compare(s.size() - 4, 4, ".dff") == 0) {
+        return s.substr(0, s.size() - 4);
+    }
     return s;
 }
 
@@ -59,16 +68,26 @@ static std::string Trim(const std::string& s) {
     return s.substr(start, end - start);
 }
 
+static void WriteLogRaw(const std::string& line) {
+    if (!g_EnableMissingLog) return;
+    FILE* f = fopen(g_LogFilePath.c_str(), "a");
+    if (f) {
+        fprintf(f, "%s\n", line.c_str());
+        fflush(f);
+        fclose(f);
+    }
+}
+
 static void LogMissing(const std::string& key, const std::string& line) {
     if (!g_EnableMissingLog) return;
     if (g_LoggedMissing.find(key) != g_LoggedMissing.end()) return;
     g_LoggedMissing.insert(key);
+    WriteLogRaw(line);
+}
 
-    FILE* f = fopen(g_LogFilePath.c_str(), "a");
-    if (f) {
-        fprintf(f, "%s\n", line.c_str());
-        fflush(f); // Crash/freeze-safe immediate write
-        fclose(f);
+static void ShowHudMsg(const std::string& msg) {
+    if (Hud_SetHelpMessage) {
+        Hud_SetHelpMessage(msg.c_str(), true, false, false);
     }
 }
 
@@ -76,7 +95,6 @@ static void LoadIniSettings() {
     std::string iniPath = g_ConfigDir + "/PedRedirect.ini";
     FILE* f = fopen(iniPath.c_str(), "r");
     if (!f) {
-        // Auto-create default INI
         f = fopen(iniPath.c_str(), "w");
         if (f) {
             fprintf(f,
@@ -112,10 +130,10 @@ static void LoadRedirectList() {
     std::string txtPath = g_ConfigDir + "/ped_redirect.txt";
     FILE* f = fopen(txtPath.c_str(), "r");
     if (!f) {
-        // Auto-create sample txt
         f = fopen(txtPath.c_str(), "w");
         if (f) {
             fprintf(f,
+                "default=babu\n"
                 "# Format: original_model=replacement_model (lowercase)\n"
                 "# Example:\n"
                 "# bbthin=bfyri\n"
@@ -133,19 +151,23 @@ static void LoadRedirectList() {
         size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
 
-        std::string orig = ToLower(Trim(line.substr(0, eq)));
-        std::string repl = ToLower(Trim(line.substr(eq + 1)));
-        if (!orig.empty() && !repl.empty()) {
+        std::string orig = StripDff(Trim(line.substr(0, eq)));
+        std::string repl = StripDff(Trim(line.substr(eq + 1)));
+        if (orig.empty() || repl.empty()) continue;
+
+        if (orig == "default") {
+            g_DefaultFallback = repl;
+        } else {
             g_RedirectMap[orig] = repl;
         }
     }
     fclose(f);
 }
 
-// --- HOOK 1: Index all .dff files from every loaded .img (FLA-safe) ---
+// --- HOOK 1: Index all valid (non-corrupt) .dff from every loaded .img ---
 #pragma pack(push, 1)
 struct RawImgHeader {
-    char magic[4]; // "VER2"
+    char magic[4];
     uint32_t count;
 };
 struct RawDirEntry {
@@ -164,11 +186,14 @@ DECL_HOOKv(LoadCdDirectory, const char* filename, int archiveId) {
     if (!fp) return;
 
     RawImgHeader hdr;
+    int added = 0;
     if (FileMgr_Read(fp, &hdr, sizeof(hdr)) == (int)sizeof(hdr) &&
         memcmp(hdr.magic, "VER2", 4) == 0 && hdr.count < 200000) {
         RawDirEntry ent;
         for (uint32_t i = 0; i < hdr.count; ++i) {
             if (FileMgr_Read(fp, &ent, sizeof(ent)) != (int)sizeof(ent)) break;
+            if (ent.streamingSize == 0) continue; // Skip empty/corrupt DFF
+
             ent.name[23] = '\0';
             std::string fname = ToLower(ent.name);
             size_t len = fname.size();
@@ -178,13 +203,15 @@ DECL_HOOKv(LoadCdDirectory, const char* filename, int archiveId) {
                 ie.packedOffset = (ent.offset & 0x00FFFFFFu) | (((uint32_t)archiveId & 0xFFu) << 24);
                 ie.streamingSize = ent.streamingSize;
                 g_ImgDffMap[base] = ie;
+                added++;
             }
         }
     }
     FileMgr_CloseFile(fp);
+    WriteLogRaw("[IMG INDEXED] " + std::string(filename) + " (ID " + std::to_string(archiveId) + "): " + std::to_string(added) + " DFFs");
 }
 
-// --- HOOK 2: Regular Peds (peds.ide) Redirect + ID Mapping ---
+// --- HOOK 2: Regular Peds (peds.ide) ---
 DECL_HOOK(int, LoadPedObject, const char* line) {
     if (!line) return LoadPedObject(line);
 
@@ -226,13 +253,14 @@ DECL_HOOKv(RequestSpecialModel, int slot, const char* name, int flags) {
         return;
     }
 
-    std::string orig = ToLower(name);
+    std::string orig = StripDff(name);
     std::string target = orig;
 
     if (g_EnableRedirect) {
         auto it = g_RedirectMap.find(orig);
         if (it != g_RedirectMap.end()) {
             target = it->second;
+            WriteLogRaw("[REDIRECT SPECIAL] " + orig + " -> " + target);
         }
     }
 
@@ -245,38 +273,51 @@ DECL_HOOKv(RequestSpecialModel, int slot, const char* name, int flags) {
     g_CurrSpecialTarget.clear();
 }
 
-// --- HOOK 4: Bridge Special -> Regular IMG lookup + Missing Special Log ---
+// --- HOOK 4: Bridge Special -> Regular IMG + Default Fallback + HUD Alert ---
 DECL_HOOK(bool, DirectoryFindItem, void* self, const char* name, uint32_t& outOffset, uint32_t& outSize) {
     if (DirectoryFindItem(self, name, outOffset, outSize)) {
         return true;
     }
 
-    // Only intercept ms_pExtraObjectsDir lookups
     if (name && ms_pExtraObjectsDir && self == *ms_pExtraObjectsDir) {
-        std::string lowerName = ToLower(name);
-        auto it = g_ImgDffMap.find(lowerName);
+        std::string cleanName = StripDff(name);
+        auto it = g_ImgDffMap.find(cleanName);
         if (it != g_ImgDffMap.end()) {
             outOffset = it->second.packedOffset;
             outSize   = it->second.streamingSize;
             return true;
         }
 
-        // Not found in any loaded IMG -> Log immediately
+        // Model missing/corrupt -> Log it
         std::string logLine;
-        if (!g_CurrSpecialOrig.empty() && g_CurrSpecialOrig != lowerName) {
+        if (!g_CurrSpecialOrig.empty() && g_CurrSpecialOrig != cleanName) {
             logLine = "[MISSING SPECIAL] Requested: " + g_CurrSpecialOrig +
-                      " -> Redirected: " + lowerName + " (Not found in any IMG)";
+                      " -> Redirected: " + cleanName + " (Not found/corrupt)";
         } else {
-            logLine = "[MISSING SPECIAL] Requested: " + lowerName + " (Not found in any IMG)";
+            logLine = "[MISSING SPECIAL] Requested: " + cleanName + " (Not found/corrupt)";
         }
-        LogMissing("SP_" + lowerName, logLine);
+
+        // Try loading Default Fallback model (e.g., babu)
+        if (!g_DefaultFallback.empty()) {
+            auto fb = g_ImgDffMap.find(g_DefaultFallback);
+            if (fb != g_ImgDffMap.end()) {
+                outOffset = fb->second.packedOffset;
+                outSize   = fb->second.streamingSize;
+                LogMissing("SP_" + cleanName, logLine + " -> Fallback loaded: " + g_DefaultFallback);
+                ShowHudMsg("Missing: " + cleanName + " -> Loaded: " + g_DefaultFallback);
+                return true;
+            }
+        }
+
+        LogMissing("SP_" + cleanName, logLine + " -> Default '" + g_DefaultFallback + "' also missing!");
+        ShowHudMsg("Missing: " + cleanName + " (No fallback!)");
     }
     return false;
 }
 
-// --- HOOK 5: Missing Regular Ped Log (peds.ide) ---
+// --- HOOK 5: Missing Regular Ped Log + HUD Alert ---
 DECL_HOOKv(RequestModel, int modelId, int flags) {
-    if (g_EnableMissingLog) {
+    if (g_EnableMissingLog && !g_ImgDffMap.empty()) {
         auto it = g_PedIdToInfo.find(modelId);
         if (it != g_PedIdToInfo.end()) {
             const PedInfo& info = it->second;
@@ -290,8 +331,9 @@ DECL_HOOKv(RequestModel, int modelId, int flags) {
                 } else {
                     logLine += "Name: " + info.origName;
                 }
-                logLine += " (Not found in any IMG)";
+                logLine += " (Not found/corrupt in any IMG)";
                 LogMissing("PED_" + std::to_string(modelId), logLine);
+                ShowHudMsg("Missing Ped: " + info.finalName + " (ID " + std::to_string(modelId) + ")");
             }
         }
     }
@@ -308,27 +350,48 @@ extern "C" void OnModLoad() {
         LoadRedirectList();
     }
 
-    // Fresh session header in log
     if (g_EnableMissingLog) {
         FILE* f = fopen(g_LogFilePath.c_str(), "w");
         if (f) {
-            fprintf(f, "=== PedRedirect Missing Models Log ===\n");
+            fprintf(f, "=== PedRedirect v1.2 Log ===\n");
+            fprintf(f, "Rules loaded: %zu | Default fallback: %s\n", g_RedirectMap.size(), g_DefaultFallback.c_str());
             fflush(f);
             fclose(f);
         }
     }
 
     void* hGTASA = aml->GetLibHandle("libGTASA.so");
-    if (!hGTASA) return;
+    if (!hGTASA) {
+        WriteLogRaw("[ERROR] libGTASA.so handle not found!");
+        return;
+    }
 
     SET_TO(ms_pExtraObjectsDir, aml->GetSym(hGTASA, "_ZN10CStreaming19ms_pExtraObjectsDirE"));
     SET_TO(FileMgr_OpenFile,    aml->GetSym(hGTASA, "_ZN8CFileMgr8OpenFileEPKcS1_"));
     SET_TO(FileMgr_Read,        aml->GetSym(hGTASA, "_ZN8CFileMgr4ReadEjPvi"));
     SET_TO(FileMgr_CloseFile,   aml->GetSym(hGTASA, "_ZN8CFileMgr9CloseFileEj"));
+    SET_TO(Hud_SetHelpMessage,  aml->GetSym(hGTASA, "_ZN4CHud14SetHelpMessageEPKcbbb"));
 
-    HOOKSYM(LoadCdDirectory,     hGTASA, "_ZN10CStreaming15LoadCdDirectoryEPKci");
-    HOOKSYM(LoadPedObject,       hGTASA, "_ZN11CFileLoader13LoadPedObjectEPKc");
-    HOOKSYM(RequestSpecialModel, hGTASA, "_ZN10CStreaming19RequestSpecialModelEiPKci");
-    HOOKSYM(DirectoryFindItem,   hGTASA, "_ZNK10CDirectory8FindItemEPKcRjS2_");
-    HOOKSYM(RequestModel,        hGTASA, "_ZN10CStreaming12RequestModelEii");
+    void* symLoadCd   = aml->GetSym(hGTASA, "_ZN10CStreaming15LoadCdDirectoryEPKci");
+    void* symLoadPed  = aml->GetSym(hGTASA, "_ZN11CFileLoader13LoadPedObjectEPKc");
+    void* symReqSpec  = aml->GetSym(hGTASA, "_ZN10CStreaming19RequestSpecialModelEiPKci");
+    void* symReqModel = aml->GetSym(hGTASA, "_ZN10CStreaming12RequestModelEii");
+
+    void* symFindItem = aml->GetSym(hGTASA, "_ZNK10CDirectory8FindItemEPKcRjS2_");
+    if (!symFindItem) symFindItem = aml->GetSym(hGTASA, "_ZN10CDirectory8FindItemEPKcRjS2_");
+
+    if (symLoadCd)   aml->Hook(symLoadCd,   (void*)LoadCdDirectory_hook,     (void**)&LoadCdDirectory);
+    if (symLoadPed)  aml->Hook(symLoadPed,  (void*)LoadPedObject_hook,       (void**)&LoadPedObject);
+    if (symReqSpec)  aml->Hook(symReqSpec,  (void*)RequestSpecialModel_hook, (void**)&RequestSpecialModel);
+    if (symFindItem) aml->Hook(symFindItem, (void*)DirectoryFindItem_hook,   (void**)&DirectoryFindItem);
+    if (symReqModel) aml->Hook(symReqModel, (void*)RequestModel_hook,        (void**)&RequestModel);
+
+    char status[256];
+    snprintf(status, sizeof(status),
+        "[HOOKS] LoadCd:%d LoadPed:%d ReqSpec:%d FindItem:%d ReqModel:%d ExtraDir:%d FileMgr:%d HudMsg:%d",
+        symLoadCd != nullptr, symLoadPed != nullptr, symReqSpec != nullptr,
+        symFindItem != nullptr, symReqModel != nullptr,
+        ms_pExtraObjectsDir != nullptr, (FileMgr_OpenFile && FileMgr_Read && FileMgr_CloseFile),
+        Hud_SetHelpMessage != nullptr);
+    WriteLogRaw(status);
 }
