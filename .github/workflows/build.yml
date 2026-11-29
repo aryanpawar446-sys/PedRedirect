@@ -1,0 +1,38 @@
+name: Build libPedRedirect.so
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch AML SDK headers
+        run: |
+          git clone --depth 1 https://github.com/AndroidModLoader/ModTemplate.git /tmp/aml_tpl
+          MOD_DIR=$(dirname $(find /tmp/aml_tpl -name "amlmod.h" | head -n 1))
+          mkdir -p jni/mod
+          cp -r "$MOD_DIR"/* jni/mod/
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r25c
+
+      - name: Build .so with ndk-build
+        run: |
+          ${{ steps.setup-ndk.outputs.ndk-path }}/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
+
+      - name: Upload libPedRedirect.so Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libPedRedirect-armeabi-v7a
+          path: libs/armeabi-v7a/libPedRedirect.so
+          
