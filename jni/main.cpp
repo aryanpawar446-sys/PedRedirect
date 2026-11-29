@@ -372,25 +372,25 @@ extern "C" void OnModLoad() {
     SET_TO(FileMgr_CloseFile,   aml->GetSym(hGTASA, "_ZN8CFileMgr9CloseFileEj"));
     SET_TO(Hud_SetHelpMessage,  aml->GetSym(hGTASA, "_ZN4CHud14SetHelpMessageEPKcbbb"));
 
-    void* symLoadCd   = aml->GetSym(hGTASA, "_ZN10CStreaming15LoadCdDirectoryEPKci");
-    void* symLoadPed  = aml->GetSym(hGTASA, "_ZN11CFileLoader13LoadPedObjectEPKc");
-    void* symReqSpec  = aml->GetSym(hGTASA, "_ZN10CStreaming19RequestSpecialModelEiPKci");
-    void* symReqModel = aml->GetSym(hGTASA, "_ZN10CStreaming12RequestModelEii");
+    uintptr_t symLoadCd   = aml->GetSym(hGTASA, "_ZN10CStreaming15LoadCdDirectoryEPKci");
+    uintptr_t symLoadPed  = aml->GetSym(hGTASA, "_ZN11CFileLoader13LoadPedObjectEPKc");
+    uintptr_t symReqSpec  = aml->GetSym(hGTASA, "_ZN10CStreaming19RequestSpecialModelEiPKci");
+    uintptr_t symReqModel = aml->GetSym(hGTASA, "_ZN10CStreaming12RequestModelEii");
 
-    void* symFindItem = aml->GetSym(hGTASA, "_ZNK10CDirectory8FindItemEPKcRjS2_");
+    uintptr_t symFindItem = aml->GetSym(hGTASA, "_ZNK10CDirectory8FindItemEPKcRjS2_");
     if (!symFindItem) symFindItem = aml->GetSym(hGTASA, "_ZN10CDirectory8FindItemEPKcRjS2_");
 
-    if (symLoadCd)   aml->Hook(symLoadCd,   (void*)LoadCdDirectory_hook,     (void**)&LoadCdDirectory);
-    if (symLoadPed)  aml->Hook(symLoadPed,  (void*)LoadPedObject_hook,       (void**)&LoadPedObject);
-    if (symReqSpec)  aml->Hook(symReqSpec,  (void*)RequestSpecialModel_hook, (void**)&RequestSpecialModel);
-    if (symFindItem) aml->Hook(symFindItem, (void*)DirectoryFindItem_hook,   (void**)&DirectoryFindItem);
-    if (symReqModel) aml->Hook(symReqModel, (void*)RequestModel_hook,        (void**)&RequestModel);
+    if (symLoadCd)   HOOK(LoadCdDirectory,     symLoadCd);
+    if (symLoadPed)  HOOK(LoadPedObject,       symLoadPed);
+    if (symReqSpec)  HOOK(RequestSpecialModel, symReqSpec);
+    if (symFindItem) HOOK(DirectoryFindItem,   symFindItem);
+    if (symReqModel) HOOK(RequestModel,        symReqModel);
 
     char status[256];
     snprintf(status, sizeof(status),
         "[HOOKS] LoadCd:%d LoadPed:%d ReqSpec:%d FindItem:%d ReqModel:%d ExtraDir:%d FileMgr:%d HudMsg:%d",
-        symLoadCd != nullptr, symLoadPed != nullptr, symReqSpec != nullptr,
-        symFindItem != nullptr, symReqModel != nullptr,
+        symLoadCd != 0, symLoadPed != 0, symReqSpec != 0,
+        symFindItem != 0, symReqModel != 0,
         ms_pExtraObjectsDir != nullptr, (FileMgr_OpenFile && FileMgr_Read && FileMgr_CloseFile),
         Hud_SetHelpMessage != nullptr);
     WriteLogRaw(status);
