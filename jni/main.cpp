@@ -2,13 +2,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <cctype>
 #include <cstdint>
 #include <string>
+#include <vector>
 #include <unordered_map>
 #include <unordered_set>
+#include <dirent.h>
 
-MYMOD(net.aryan.pedredirect, PedRedirect, 1.3, Aryan)
+MYMOD(net.aryan.pedredirect, PedRedirect, 1.4, Aryan)
 NEEDGAME(com.rockstargames.gtasa)
 
 // --- Settings ---
@@ -18,7 +21,8 @@ static bool g_LogPedIdeID      = true;
 
 static std::string g_ConfigDir;
 static std::string g_LogFilePath;
-static std::string g_DefaultFallback = "bfost";
+static std::string g_DefaultFallback = "babu";
+static std::vector<std::string> g_BaseDirs;
 
 // --- Data Maps ---
 struct ImgEntry {
@@ -42,9 +46,7 @@ static std::string g_CurrSpecialTarget;
 
 // --- Engine Pointers ---
 static void** ms_pExtraObjectsDir = nullptr;
-static void* (*FileMgr_OpenFile)(const char*, const char*) = nullptr;
-static int   (*FileMgr_Read)(void*, void*, int) = nullptr;
-static int   (*FileMgr_CloseFile)(void*) = nullptr;
+static char*  StorageRootBuffer   = nullptr;
 static void  (*Hud_SetHelpMessage)(const char*, uint16_t*, bool, bool, bool, uint32_t) = nullptr;
 
 // --- Utils ---
@@ -95,6 +97,73 @@ static void ShowHudMsg(const std::string& msg) {
     }
     u16[len] = 0;
     Hud_SetHelpMessage("PR_MSG", u16, true, false, false, 0);
+}
+
+// Case-insensitive path resolver for Android storage
+static FILE* OpenCaseInsensitive(const std::string& baseDir, const std::string& relPath) {
+    std::string full = baseDir + "/" + relPath;
+    FILE* fp = fopen(full.c_str(), "rb");
+    if (fp) return fp;
+
+    std::string fullLow = baseDir + "/" + ToLower(relPath);
+    fp = fopen(fullLow.c_str(), "rb");
+    if (fp) return fp;
+
+    std::string curr = baseDir;
+    size_t pos = 0;
+    while (pos < relPath.size()) {
+        size_t slash = relPath.find('/', pos);
+        std::string part = (slash == std::string::npos) ? relPath.substr(pos) : relPath.substr(pos, slash - pos);
+        pos = (slash == std::string::npos) ? relPath.size() : slash + 1;
+        if (part.empty()) continue;
+
+        DIR* dir = opendir(curr.c_str());
+        if (!dir) return nullptr;
+
+        std::string matched;
+        struct dirent* ent;
+        while ((ent = readdir(dir)) != nullptr) {
+            if (strcasecmp(ent->d_name, part.c_str()) == 0) {
+                matched = ent->d_name;
+                break;
+            }
+        }
+        closedir(dir);
+
+        if (matched.empty()) return nullptr;
+        curr += "/" + matched;
+    }
+    return fopen(curr.c_str(), "rb");
+}
+
+static void BuildBaseDirs() {
+    g_BaseDirs.clear();
+
+    // Primary unprotected game files directory
+    g_BaseDirs.push_back("/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/files");
+
+    // Derive .../files from .../configs dynamically
+    std::string cfg = g_ConfigDir;
+    while (!cfg.empty() && (cfg.back() == '/' || cfg.back() == '\\')) cfg.pop_back();
+    size_t lastSlash = cfg.find_last_of('/');
+    if (lastSlash != std::string::npos) {
+        g_BaseDirs.push_back(cfg.substr(0, lastSlash) + "/files");
+    }
+
+    if (StorageRootBuffer && StorageRootBuffer[0] != '\0') {
+        std::string sr = StorageRootBuffer;
+        while (!sr.empty() && (sr.back() == '/' || sr.back() == '\\')) sr.pop_back();
+        if (!sr.empty()) g_BaseDirs.push_back(sr);
+    }
+
+    const char* dataPath = aml->GetDataPath();
+    if (dataPath && dataPath[0] != '\0') {
+        std::string dp = dataPath;
+        while (!dp.empty() && dp.back() == '/') dp.pop_back();
+        g_BaseDirs.push_back(dp);
+    }
+
+    g_BaseDirs.push_back("/storage/emulated/0/Android/data/com.rockstargames.gtasa/files");
 }
 
 static void LoadIniSettings() {
@@ -184,54 +253,28 @@ struct RawDirEntry {
 };
 #pragma pack(pop)
 
-static int IndexFromCFileMgr(const char* filename, int archiveId) {
-    if (!FileMgr_OpenFile || !FileMgr_Read || !FileMgr_CloseFile) return -1;
-    void* fp = FileMgr_OpenFile(filename, "rb");
-    if (!fp) return -1;
+DECL_HOOKv(LoadCdDirectory, const char* filename, int archiveId) {
+    LoadCdDirectory(filename, archiveId);
+    if (!filename) return;
 
-    RawImgHeader hdr;
-    int added = 0;
-    if (FileMgr_Read(fp, &hdr, sizeof(hdr)) == (int)sizeof(hdr) &&
-        memcmp(hdr.magic, "VER2", 4) == 0 && hdr.count < 200000) {
-        RawDirEntry ent;
-        for (uint32_t i = 0; i < hdr.count; ++i) {
-            if (FileMgr_Read(fp, &ent, sizeof(ent)) != (int)sizeof(ent)) break;
-            if (ent.streamingSize == 0) continue;
+    if (g_BaseDirs.empty()) BuildBaseDirs();
 
-            ent.name[23] = '\0';
-            std::string fname = ToLower(ent.name);
-            size_t len = fname.size();
-            if (len > 4 && fname.compare(len - 4, 4, ".dff") == 0) {
-                std::string base = fname.substr(0, len - 4);
-                ImgEntry ie;
-                ie.packedOffset = (ent.offset & 0x00FFFFFFu) | (((uint32_t)archiveId & 0xFFu) << 24);
-                ie.streamingSize = ent.streamingSize;
-                g_ImgDffMap[base] = ie;
-                added++;
-            }
-        }
-    }
-    FileMgr_CloseFile(fp);
-    return added;
-}
-
-static int IndexFromPosix(const char* filename, int archiveId) {
     std::string rel = filename;
     for (char& c : rel) if (c == '\\') c = '/';
+    while (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
 
-    std::string dataDir = aml->GetDataPath();
-    std::string candidates[3] = {
-        rel,
-        dataDir + "/" + rel,
-        dataDir + "/" + ToLower(rel)
-    };
-
-    FILE* fp = nullptr;
-    for (int i = 0; i < 3; ++i) {
-        fp = fopen(candidates[i].c_str(), "rb");
-        if (fp) break;
+    FILE* fp = fopen(rel.c_str(), "rb");
+    if (!fp) {
+        for (const std::string& base : g_BaseDirs) {
+            fp = OpenCaseInsensitive(base, rel);
+            if (fp) break;
+        }
     }
-    if (!fp) return -1;
+
+    if (!fp) {
+        WriteLogRaw("[IMG WARN] Could not open: " + std::string(filename) + " (ID " + std::to_string(archiveId) + ")");
+        return;
+    }
 
     RawImgHeader hdr;
     int added = 0;
@@ -240,7 +283,7 @@ static int IndexFromPosix(const char* filename, int archiveId) {
         RawDirEntry ent;
         for (uint32_t i = 0; i < hdr.count; ++i) {
             if (fread(&ent, 1, sizeof(ent), fp) != sizeof(ent)) break;
-            if (ent.streamingSize == 0) continue;
+            if (ent.streamingSize == 0) continue; // Skip empty/corrupt DFF
 
             ent.name[23] = '\0';
             std::string fname = ToLower(ent.name);
@@ -256,23 +299,7 @@ static int IndexFromPosix(const char* filename, int archiveId) {
         }
     }
     fclose(fp);
-    return added;
-}
-
-DECL_HOOKv(LoadCdDirectory, const char* filename, int archiveId) {
-    LoadCdDirectory(filename, archiveId);
-    if (!filename) return;
-
-    int added = IndexFromCFileMgr(filename, archiveId);
-    if (added < 0) {
-        added = IndexFromPosix(filename, archiveId);
-    }
-
-    if (added >= 0) {
-        WriteLogRaw("[IMG INDEXED] " + std::string(filename) + " (ID " + std::to_string(archiveId) + "): " + std::to_string(added) + " DFFs");
-    } else {
-        WriteLogRaw("[IMG WARN] Could not open: " + std::string(filename) + " (ID " + std::to_string(archiveId) + ")");
-    }
+    WriteLogRaw("[IMG INDEXED] " + std::string(filename) + " (ID " + std::to_string(archiveId) + "): " + std::to_string(added) + " DFFs");
 }
 
 // --- HOOK 2: Regular Peds (peds.ide) ---
@@ -353,7 +380,6 @@ DECL_HOOK(bool, DirectoryFindItem, void* self, const char* name, uint32_t& outOf
             return true;
         }
 
-        // Model missing/corrupt -> Log it
         std::string logLine;
         if (!g_CurrSpecialOrig.empty() && g_CurrSpecialOrig != cleanName) {
             logLine = "[MISSING SPECIAL] Requested: " + g_CurrSpecialOrig +
@@ -362,7 +388,6 @@ DECL_HOOK(bool, DirectoryFindItem, void* self, const char* name, uint32_t& outOf
             logLine = "[MISSING SPECIAL] Requested: " + cleanName + " (Not found/corrupt)";
         }
 
-        // Try loading Default Fallback model
         if (!g_DefaultFallback.empty()) {
             auto fb = g_ImgDffMap.find(g_DefaultFallback);
             if (fb != g_ImgDffMap.end()) {
@@ -374,7 +399,6 @@ DECL_HOOK(bool, DirectoryFindItem, void* self, const char* name, uint32_t& outOf
             }
         }
 
-        // Emergency anti-freeze fallback to male01 if default also missing
         auto em = g_ImgDffMap.find("male01");
         if (em != g_ImgDffMap.end()) {
             outOffset = em->second.packedOffset;
@@ -408,7 +432,6 @@ DECL_HOOKv(RequestModel, int modelId, int flags) {
                 }
                 logLine += " (Not found/corrupt in any IMG)";
 
-                // Redirect regular ped request to fallback ped ID if available
                 int fallbackId = -1;
                 auto fbIdIt = g_PedNameToId.find(g_DefaultFallback);
                 if (fbIdIt != g_PedNameToId.end() && g_ImgDffMap.find(g_DefaultFallback) != g_ImgDffMap.end()) {
@@ -435,14 +458,12 @@ extern "C" void OnModLoad() {
     g_LogFilePath = g_ConfigDir + "/missing_models.log";
 
     LoadIniSettings();
-    if (g_EnableRedirect) {
-        LoadRedirectList();
-    }
+    LoadRedirectList();
 
     if (g_EnableMissingLog) {
         FILE* f = fopen(g_LogFilePath.c_str(), "w");
         if (f) {
-            fprintf(f, "=== PedRedirect v1.3 Log ===\n");
+            fprintf(f, "=== PedRedirect v1.4 Log ===\n");
             fprintf(f, "Rules loaded: %zu | Default fallback: %s\n", g_RedirectMap.size(), g_DefaultFallback.c_str());
             fflush(f);
             fclose(f);
@@ -456,23 +477,8 @@ extern "C" void OnModLoad() {
     }
 
     SET_TO(ms_pExtraObjectsDir, aml->GetSym(hGTASA, "_ZN10CStreaming19ms_pExtraObjectsDirE"));
-    SET_TO(FileMgr_OpenFile,    aml->GetSym(hGTASA, "_ZN8CFileMgr8OpenFileEPKcS1_"));
+    SET_TO(StorageRootBuffer,   aml->GetSym(hGTASA, "StorageRootBuffer"));
 
-    // Resolve CFileMgr::Read (check all Android manglings)
-    uintptr_t symRead = aml->GetSym(hGTASA, "_ZN8CFileMgr4ReadEP7__sFILEPvi");
-    if (!symRead) symRead = aml->GetSym(hGTASA, "_ZN8CFileMgr4ReadEPvS0_i");
-    if (!symRead) symRead = aml->GetSym(hGTASA, "_ZN8CFileMgr4ReadEiPvi");
-    if (!symRead) symRead = aml->GetSym(hGTASA, "_ZN8CFileMgr4ReadEjPvi");
-    SET_TO(FileMgr_Read, symRead);
-
-    // Resolve CFileMgr::CloseFile (check all Android manglings)
-    uintptr_t symClose = aml->GetSym(hGTASA, "_ZN8CFileMgr9CloseFileEP7__sFILE");
-    if (!symClose) symClose = aml->GetSym(hGTASA, "_ZN8CFileMgr9CloseFileEPv");
-    if (!symClose) symClose = aml->GetSym(hGTASA, "_ZN8CFileMgr9CloseFileEi");
-    if (!symClose) symClose = aml->GetSym(hGTASA, "_ZN8CFileMgr9CloseFileEj");
-    SET_TO(FileMgr_CloseFile, symClose);
-
-    // Resolve CHud::SetHelpMessage (Android UTF-16 signature)
     uintptr_t symHud = aml->GetSym(hGTASA, "_ZN4CHud14SetHelpMessageEPKcPtbbbj");
     if (!symHud) symHud = aml->GetSym(hGTASA, "_ZN4CHud14SetHelpMessageEPKcPtbbb");
     SET_TO(Hud_SetHelpMessage, symHud);
@@ -493,10 +499,10 @@ extern "C" void OnModLoad() {
 
     char status[256];
     snprintf(status, sizeof(status),
-        "[HOOKS] LoadCd:%d LoadPed:%d ReqSpec:%d FindItem:%d ReqModel:%d ExtraDir:%d FileMgr:%d HudMsg:%d",
+        "[HOOKS] LoadCd:%d LoadPed:%d ReqSpec:%d FindItem:%d ReqModel:%d ExtraDir:%d RootBuf:%d HudMsg:%d",
         symLoadCd != 0, symLoadPed != 0, symReqSpec != 0,
         symFindItem != 0, symReqModel != 0,
-        ms_pExtraObjectsDir != nullptr, (FileMgr_OpenFile && FileMgr_Read && FileMgr_CloseFile),
+        ms_pExtraObjectsDir != nullptr, StorageRootBuffer != nullptr,
         Hud_SetHelpMessage != nullptr);
     WriteLogRaw(status);
 }
