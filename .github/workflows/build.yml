@@ -15,8 +15,8 @@ jobs:
 
       - name: Fetch AML SDK headers
         run: |
-          git clone --depth 1 https://github.com/AndroidModLoader/ModTemplate.git /tmp/aml_tpl
-          MOD_DIR=$(dirname $(find /tmp/aml_tpl -name "amlmod.h" | head -n 1))
+          git clone --depth 1 https://github.com/AndroidModLoader/AndroidModLoader.git /tmp/aml_repo
+          MOD_DIR=$(dirname $(find /tmp/aml_repo -name "amlmod.h" | head -n 1))
           mkdir -p jni/mod
           cp -r "$MOD_DIR"/* jni/mod/
 
