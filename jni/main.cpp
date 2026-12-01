@@ -5,28 +5,54 @@
 #include <strings.h>
 #include <cctype>
 #include <cstdint>
+#include <csignal>
+#include <csetjmp>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/syscall.h>
 #include <string>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
 #include <dirent.h>
 
-MYMOD(net.aryan.pedredirect, PedRedirect, 1.6, Aryan)
+MYMOD(net.aryan.pedredirect, PedRedirect, 2.1, Aryan)
 NEEDGAME(com.rockstargames.gtasa)
 
-// --- Settings (PedRedirect.ini) ---
-static bool     g_EnableRedirect      = true;
-static bool     g_EnableMissingLog    = true;
-static bool     g_LogPedIdeID         = true;
-static bool     g_EnableVBufGuard     = true;
-static uint32_t g_MaxVBufKB           = 1900; // AA28/AA30 crash at ~1974 KB (2,022,160 bytes)
-static bool     g_EnableDffValidate   = true;
-static bool     g_EnableAutoBlacklist = true;
+// ==========================================================
+// Settings (Configurable via configs/PedRedirect.ini)
+// ==========================================================
+// [General]
+static bool        g_EnableRedirect           = true;
+static bool        g_EnableRegularPedRedirect = true;
+static bool        g_EnableSpecialRedirect    = true;
+static bool        g_EnableCutsceneRedirect   = true;
+static bool        g_EnableMissingFallback    = true;
+static std::string g_SubFolderName            = "ARYANY";
 
+// [CrashGuard]
+static bool        g_EnableCrashCatcher       = true;
+static bool        g_EnableVBufGuard          = true;
+static uint32_t    g_MaxVBufKB                = 1900; // Safe default for HD player.img & HD skins
+static bool        g_SkipPlayerCJGuard        = true; // Never block base CJ (ID 0 / player.img)
+static bool        g_EnableDffValidate        = true;
+static bool        g_EnableAutoBlacklist      = true;
+static bool        g_EnableLiveSwap           = true;
+
+// [Logging]
+static bool        g_EnableLogging            = true;
+static bool        g_LogPedIdeID              = true;
+static bool        g_LogRedirects             = true;
+static bool        g_EnableHudMessages        = true;
+
+// --- Resolved Paths ---
 static std::string g_ConfigDir;
-static std::string g_LogFilePath;
-static std::string g_BadListPath;
-static std::string g_DefaultFallback = "babu";
+static std::string g_ExtraDir;      // <ConfigDir>/<SubFolderName> (default: configs/ARYANY)
+static std::string g_LogFilePath;   // configs/ARYANY/missing_models.log
+static std::string g_BadListPath;   // configs/ARYANY/bad_models.txt
+static std::string g_RedirectPath;  // configs/ARYANY/ped_redirect.txt or configs/ped_redirect.txt
+static std::string g_DefaultFallback = "wfybe";
 static std::vector<std::string> g_BaseDirs;
 
 // --- Data Maps ---
@@ -45,26 +71,87 @@ static std::unordered_map<std::string, std::string> g_RedirectMap;
 static std::unordered_map<std::string, ImgEntry>    g_ImgDffMap;
 static std::unordered_map<int, PedInfo>             g_PedIdToInfo;
 static std::unordered_map<std::string, int>         g_PedNameToId;
-static std::unordered_set<std::string>              g_LoggedMissing;
+static std::unordered_set<std::string>              g_LoggedKeys;
 static std::unordered_set<std::string>              g_BadModels;
 static std::unordered_map<std::string, std::string> g_BadReasons;
 
-// Active model tracking for live GPU guard
-static std::string g_SpecialSlotToName[12]; // slots 1..10 -> model IDs 290..299
+// Active model tracking (Special slots 1..10 <-> Model IDs 290..299)
+static std::string g_SpecialSlotToName[12];
 static std::string g_CurrSpecialOrig;
 static std::string g_CurrSpecialTarget;
 static std::string g_LastRequestedModel;
+static std::string g_LastSpecialModel;
+static std::string g_LastCutsceneModel;
 static std::string g_CurrRenderModel;
+static uint16_t    g_CurrRenderModelId = 0;
 
 static int      g_InPedRender       = 0;
+static int      g_InCutsceneRender  = 0;
 static int      g_InOpenGLInstance  = 0;
+static bool     g_InLiveSwap        = false;
 static bool     g_VBufOverflowHit   = false;
 static uint32_t g_VBufOverflowBytes = 0;
+static uint32_t g_LastVBufAttempt   = 0;
+
+// --- Async-Signal-Safe SIGSEGV / SIGBUS Crash-Catcher ---
+static constexpr int MAX_JUMP_DEPTH = 8;
+static sigjmp_buf               g_JumpStack[MAX_JUMP_DEPTH];
+static volatile sig_atomic_t    g_JumpDepth       = 0;
+static volatile pid_t           g_GuardTid        = 0;
+static volatile sig_atomic_t    g_CaughtSignal    = 0;
+static void* volatile           g_CaughtFaultAddr = nullptr;
+static bool                     g_SigInstalled    = false;
+static struct sigaction         g_PrevSigSegv     = {};
+static struct sigaction         g_PrevSigBus      = {};
 
 // --- Engine Pointers ---
 static void** ms_pExtraObjectsDir = nullptr;
 static char*  StorageRootBuffer   = nullptr;
 static void  (*Hud_SetHelpMessage)(const char*, uint16_t*, bool, bool, bool, uint32_t) = nullptr;
+static void  (*CStreaming_LoadAllRequestedModels)(bool) = nullptr;
+static void  (*CPed_SetModelIndex)(void*, unsigned int) = nullptr;
+
+// Forward declaration for original RequestModel
+static void (*RequestModel)(int, int) = nullptr;
+
+// --- Async-signal-safe thread ID ---
+static inline pid_t GetCurrentTid() {
+    return (pid_t)syscall(SYS_gettid);
+}
+
+// --- Signal Handler (Runs BEFORE FLA & AML when inside guarded render calls) ---
+static void PedCrashSignalHandler(int sig, siginfo_t* info, void* uctx) {
+    if (g_EnableCrashCatcher && g_JumpDepth > 0 && GetCurrentTid() == g_GuardTid) {
+        g_CaughtSignal    = sig;
+        g_CaughtFaultAddr = info ? info->si_addr : nullptr;
+        int idx = (int)g_JumpDepth - 1;
+        if (idx >= 0 && idx < MAX_JUMP_DEPTH) {
+            siglongjmp(g_JumpStack[idx], 1);
+        }
+    }
+
+    struct sigaction* prev = (sig == SIGBUS) ? &g_PrevSigBus : &g_PrevSigSegv;
+    if ((prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction) {
+        prev->sa_sigaction(sig, info, uctx);
+    } else if (prev->sa_handler && prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN) {
+        prev->sa_handler(sig);
+    } else {
+        signal(sig, SIG_DFL);
+        raise(sig);
+    }
+}
+
+static void EnsureSignalHandlerInstalled() {
+    if (g_SigInstalled || !g_EnableCrashCatcher) return;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = PedCrashSignalHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, &g_PrevSigSegv);
+    sigaction(SIGBUS,  &sa, &g_PrevSigBus);
+    g_SigInstalled = true;
+}
 
 // --- Utils ---
 static std::string ToLower(std::string s) {
@@ -93,12 +180,36 @@ static std::string Trim(const std::string& s) {
     return s.substr(start, end - start);
 }
 
+static bool FileExists(const std::string& path) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (f) {
+        fclose(f);
+        return true;
+    }
+    return false;
+}
+
+static void EnsureDirExists(const std::string& path) {
+    if (path.empty()) return;
+    mkdir(path.c_str(), 0777);
+}
+
+static std::string SanitizeFolderName(const std::string& raw) {
+    std::string out;
+    for (char c : raw) {
+        if (std::isalnum((unsigned char)c) || c == '_' || c == '-') {
+            out.push_back(c);
+        }
+    }
+    return out.empty() ? "ARYANY" : out;
+}
+
 static bool IsSafeFallbackName(const std::string& name) {
     return name.empty() || name == g_DefaultFallback || name == "male01" || name == "player";
 }
 
 static void WriteLogRaw(const std::string& line) {
-    if (!g_EnableMissingLog) return;
+    if (!g_EnableLogging || g_LogFilePath.empty()) return;
     FILE* f = fopen(g_LogFilePath.c_str(), "a");
     if (f) {
         fprintf(f, "%s\n", line.c_str());
@@ -107,15 +218,15 @@ static void WriteLogRaw(const std::string& line) {
     }
 }
 
-static void LogMissing(const std::string& key, const std::string& line) {
-    if (!g_EnableMissingLog) return;
-    if (g_LoggedMissing.find(key) != g_LoggedMissing.end()) return;
-    g_LoggedMissing.insert(key);
+static void LogOnce(const std::string& key, const std::string& line) {
+    if (!g_EnableLogging) return;
+    if (g_LoggedKeys.find(key) != g_LoggedKeys.end()) return;
+    g_LoggedKeys.insert(key);
     WriteLogRaw(line);
 }
 
 static void ShowHudMsg(const std::string& msg) {
-    if (!Hud_SetHelpMessage) return;
+    if (!g_EnableHudMessages || !Hud_SetHelpMessage) return;
     uint16_t u16[256];
     size_t len = msg.size() < 255 ? msg.size() : 255;
     for (size_t i = 0; i < len; ++i) {
@@ -138,6 +249,7 @@ static void AddBadModel(const std::string& rawName, const std::string& reason, b
     if (!reason.empty()) g_BadReasons[name] = reason;
 
     if (isNew && persistToFile && g_EnableAutoBlacklist && !g_BadListPath.empty()) {
+        EnsureDirExists(g_ExtraDir);
         FILE* f = fopen(g_BadListPath.c_str(), "a");
         if (f) {
             fprintf(f, "%s # %s\n", name.c_str(), reason.c_str());
@@ -147,7 +259,6 @@ static void AddBadModel(const std::string& rawName, const std::string& reason, b
     }
 }
 
-// Follow chained redirects safely (e.g. cs_hern -> cshernandez -> aa10)
 static std::string ResolveRedirect(const std::string& name) {
     std::string cur = name;
     if (g_EnableRedirect) {
@@ -158,6 +269,16 @@ static std::string ResolveRedirect(const std::string& name) {
         }
     }
     return cur;
+}
+
+static int GetFallbackPedModelId() {
+    auto it = g_PedNameToId.find(g_DefaultFallback);
+    if (it != g_PedNameToId.end() && g_ImgDffMap.find(g_DefaultFallback) != g_ImgDffMap.end()) {
+        return it->second;
+    }
+    auto em = g_PedNameToId.find("male01");
+    if (em != g_PedNameToId.end()) return em->second;
+    return 7; // male01 default ID
 }
 
 // --- RenderWare DFF Header Validator (for custom.img) ---
@@ -176,7 +297,6 @@ static bool ValidateDffHeader(FILE* fp, uint32_t offsetSectors, uint16_t sizeSec
         outReason = "CORRUPT_EOF";
         return false;
     }
-    // 0x10 = rwID_CLUMP
     if (rootHdr[0] != 0x10u) {
         outReason = "CORRUPT_HEADER";
         return false;
@@ -186,8 +306,6 @@ static bool ValidateDffHeader(FILE* fp, uint32_t offsetSectors, uint16_t sizeSec
     if (clumpEnd > endOff) clumpEnd = endOff;
 
     uint64_t pos = baseOff + 12ULL;
-    int geomChecked = 0;
-
     while (pos + 12ULL <= clumpEnd) {
         if (fseek(fp, (long)pos, SEEK_SET) != 0) break;
         uint32_t ch[3] = {0, 0, 0};
@@ -196,12 +314,10 @@ static bool ValidateDffHeader(FILE* fp, uint32_t offsetSectors, uint16_t sizeSec
         uint32_t csize = ch[1];
         uint64_t nextPos = pos + 12ULL + (uint64_t)csize;
 
-        // 0x1A = rwID_GEOMETRYLIST
         if (ctype == 0x1Au) {
             uint64_t gpos = pos + 12ULL;
             uint64_t gend = nextPos <= clumpEnd ? nextPos : clumpEnd;
 
-            // Skip GeometryList Struct (0x01)
             if (gpos + 12ULL <= gend && fseek(fp, (long)gpos, SEEK_SET) == 0) {
                 uint32_t sh[3] = {0, 0, 0};
                 if (fread(sh, 4, 3, fp) == 3 && sh[0] == 0x01u) {
@@ -209,7 +325,6 @@ static bool ValidateDffHeader(FILE* fp, uint32_t offsetSectors, uint16_t sizeSec
                 }
             }
 
-            // Walk ALL Geometry (0x0F) chunks inside GeometryList
             while (gpos + 12ULL <= gend) {
                 if (fseek(fp, (long)gpos, SEEK_SET) != 0) break;
                 uint32_t gh[3] = {0, 0, 0};
@@ -221,7 +336,6 @@ static bool ValidateDffHeader(FILE* fp, uint32_t offsetSectors, uint16_t sizeSec
                     uint32_t gsData[4] = {0, 0, 0, 0};
                     if (fread(gsHdr, 4, 3, fp) == 3 && gsHdr[0] == 0x01u && fread(gsData, 4, 4, fp) == 4) {
                         uint32_t numVerts = gsData[2];
-                        geomChecked++;
                         if (numVerts == 0) {
                             outReason = "ZERO_VERTS";
                             return false;
@@ -240,8 +354,6 @@ static bool ValidateDffHeader(FILE* fp, uint32_t offsetSectors, uint16_t sizeSec
         if (nextPos <= pos) break;
         pos = nextPos;
     }
-
-    (void)geomChecked;
     return true;
 }
 
@@ -308,28 +420,63 @@ static void BuildBaseDirs() {
     g_BaseDirs.push_back("/storage/emulated/0/Android/data/com.rockstargames.gtasa/files");
 }
 
+static void WriteFullIni(const std::string& iniPath) {
+    FILE* f = fopen(iniPath.c_str(), "w");
+    if (!f) return;
+    fprintf(f,
+        "# PedRedirect v2.1 Configuration\n"
+        "# Extra files (logs, bad_models.txt, optional ped_redirect.txt) are stored in configs/%s/\n\n"
+        "[General]\n"
+        "EnableRedirect = %d\n"
+        "EnableRegularPedRedirect = %d\n"
+        "EnableSpecialRedirect = %d\n"
+        "EnableCutsceneRedirect = %d\n"
+        "EnableMissingFallback = %d\n"
+        "SubFolder = %s\n\n"
+        "[CrashGuard]\n"
+        "EnableCrashCatcher = %d\n"
+        "EnableVBufGuard = %d\n"
+        "MaxVBufKB = %u\n"
+        "SkipPlayerCJGuard = %d\n"
+        "EnableDffValidate = %d\n"
+        "EnableAutoBlacklist = %d\n"
+        "EnableLiveSwap = %d\n\n"
+        "[Logging]\n"
+        "EnableLogging = %d\n"
+        "LogPedIdeID = %d\n"
+        "LogRedirects = %d\n"
+        "EnableHudMessages = %d\n",
+        g_SubFolderName.c_str(),
+        g_EnableRedirect ? 1 : 0,
+        g_EnableRegularPedRedirect ? 1 : 0,
+        g_EnableSpecialRedirect ? 1 : 0,
+        g_EnableCutsceneRedirect ? 1 : 0,
+        g_EnableMissingFallback ? 1 : 0,
+        g_SubFolderName.c_str(),
+        g_EnableCrashCatcher ? 1 : 0,
+        g_EnableVBufGuard ? 1 : 0,
+        g_MaxVBufKB,
+        g_SkipPlayerCJGuard ? 1 : 0,
+        g_EnableDffValidate ? 1 : 0,
+        g_EnableAutoBlacklist ? 1 : 0,
+        g_EnableLiveSwap ? 1 : 0,
+        g_EnableLogging ? 1 : 0,
+        g_LogPedIdeID ? 1 : 0,
+        g_LogRedirects ? 1 : 0,
+        g_EnableHudMessages ? 1 : 0
+    );
+    fclose(f);
+}
+
 static void LoadIniSettings() {
     std::string iniPath = g_ConfigDir + "/PedRedirect.ini";
     FILE* f = fopen(iniPath.c_str(), "r");
     if (!f) {
-        f = fopen(iniPath.c_str(), "w");
-        if (f) {
-            fprintf(f,
-                "[Settings]\n"
-                "EnableRedirect = 1\n"
-                "EnableMissingLog = 1\n"
-                "LogPedIdeID = 1\n"
-                "EnableVBufGuard = 1\n"
-                "MaxVBufKB = 1900\n"
-                "EnableDffValidate = 1\n"
-                "EnableAutoBlacklist = 1\n"
-            );
-            fclose(f);
-        }
+        WriteFullIni(iniPath);
         return;
     }
 
-    bool hasVBufKey = false;
+    bool hasV21Keys = false;
     char buf[256];
     while (fgets(buf, sizeof(buf), f)) {
         std::string line = Trim(buf);
@@ -341,46 +488,57 @@ static void LoadIniSettings() {
         std::string val = Trim(line.substr(eq + 1));
         int num = atoi(val.c_str());
 
-        if (key == "enableredirect")           g_EnableRedirect      = (num != 0);
-        else if (key == "enablemissinglog")    g_EnableMissingLog    = (num != 0);
-        else if (key == "logpedideid")         g_LogPedIdeID         = (num != 0);
-        else if (key == "enablevbufguard")     { g_EnableVBufGuard = (num != 0); hasVBufKey = true; }
-        else if (key == "maxvbufkb")           { if (num >= 512 && num <= 4096) g_MaxVBufKB = (uint32_t)num; hasVBufKey = true; }
-        else if (key == "enabledffvalidate")   g_EnableDffValidate   = (num != 0);
-        else if (key == "enableautoblacklist") g_EnableAutoBlacklist = (num != 0);
+        if (key == "enableredirect")                  g_EnableRedirect           = (num != 0);
+        else if (key == "enableregularpedredirect")   { g_EnableRegularPedRedirect = (num != 0); hasV21Keys = true; }
+        else if (key == "enablespecialredirect")      { g_EnableSpecialRedirect    = (num != 0); hasV21Keys = true; }
+        else if (key == "enablecutsceneredirect")     { g_EnableCutsceneRedirect   = (num != 0); hasV21Keys = true; }
+        else if (key == "enablemissingfallback")      { g_EnableMissingFallback    = (num != 0); hasV21Keys = true; }
+        else if (key == "subfolder")                  { g_SubFolderName            = SanitizeFolderName(val); hasV21Keys = true; }
+        else if (key == "enablecrashcatcher")         g_EnableCrashCatcher       = (num != 0);
+        else if (key == "enablevbufguard")            g_EnableVBufGuard          = (num != 0);
+        else if (key == "maxvbufkb")                  { if (num >= 512 && num <= 8192) g_MaxVBufKB = (uint32_t)num; }
+        else if (key == "skipplayercjguard")          { g_SkipPlayerCJGuard        = (num != 0); hasV21Keys = true; }
+        else if (key == "enabledffvalidate")          g_EnableDffValidate        = (num != 0);
+        else if (key == "enableautoblacklist")        g_EnableAutoBlacklist      = (num != 0);
+        else if (key == "enableliveswap")             g_EnableLiveSwap           = (num != 0);
+        else if (key == "enablelogging" || key == "enablemissinglog") g_EnableLogging = (num != 0);
+        else if (key == "logpedideid")                g_LogPedIdeID              = (num != 0);
+        else if (key == "logredirects")               { g_LogRedirects             = (num != 0); hasV21Keys = true; }
+        else if (key == "enablehudmessages")          { g_EnableHudMessages        = (num != 0); hasV21Keys = true; }
     }
     fclose(f);
 
-    // Upgrade older v1.5 INI automatically by appending new v1.6 options
-    if (!hasVBufKey) {
-        FILE* fa = fopen(iniPath.c_str(), "a");
-        if (fa) {
-            fprintf(fa,
-                "\n# PedRedirect v1.6 Crash-Guard Settings\n"
-                "EnableVBufGuard = 1\n"
-                "MaxVBufKB = 1900\n"
-                "EnableDffValidate = 1\n"
-                "EnableAutoBlacklist = 1\n"
-            );
-            fclose(fa);
-        }
+    // Upgrade older INI to v2.1 cleanly while preserving existing user values
+    if (!hasV21Keys) {
+        WriteFullIni(iniPath);
     }
 }
 
 static void LoadRedirectList() {
-    std::string txtPath = g_ConfigDir + "/ped_redirect.txt";
-    FILE* f = fopen(txtPath.c_str(), "r");
-    if (!f) {
-        f = fopen(txtPath.c_str(), "w");
+    std::string subTxt  = g_ExtraDir  + "/ped_redirect.txt";
+    std::string rootTxt = g_ConfigDir + "/ped_redirect.txt";
+
+    // Priority: configs/ARYANY/ped_redirect.txt -> fallback: configs/ped_redirect.txt
+    if (FileExists(subTxt)) {
+        g_RedirectPath = subTxt;
+    } else if (FileExists(rootTxt)) {
+        g_RedirectPath = rootTxt;
+    } else {
+        EnsureDirExists(g_ExtraDir);
+        g_RedirectPath = subTxt;
+        FILE* f = fopen(g_RedirectPath.c_str(), "w");
         if (f) {
             fprintf(f,
-                "default=babu\n"
+                "default=wfybe\n"
                 "# Format: original_model=replacement_model (lowercase)\n"
             );
             fclose(f);
         }
         return;
     }
+
+    FILE* f = fopen(g_RedirectPath.c_str(), "r");
+    if (!f) return;
 
     char buf[256];
     while (fgets(buf, sizeof(buf), f)) {
@@ -402,20 +560,9 @@ static void LoadRedirectList() {
     fclose(f);
 }
 
-static void LoadBadModelsList() {
-    g_BadListPath = g_ConfigDir + "/bad_models.txt";
-    FILE* f = fopen(g_BadListPath.c_str(), "r");
-    if (!f) {
-        f = fopen(g_BadListPath.c_str(), "w");
-        if (f) {
-            fprintf(f,
-                "# Auto-generated by PedRedirect v1.6 Crash-Guard\n"
-                "# Models listed here automatically fallback to default (e.g. wfybe)\n"
-            );
-            fclose(f);
-        }
-        return;
-    }
+static void ReadBadModelsFile(const std::string& path) {
+    FILE* f = fopen(path.c_str(), "r");
+    if (!f) return;
 
     char buf[256];
     while (fgets(buf, sizeof(buf), f)) {
@@ -436,32 +583,75 @@ static void LoadBadModelsList() {
     fclose(f);
 }
 
-// Helper: Resolve model name from a CPed* safely
-static std::string GetModelNameFromPed(void* ped) {
-    if (ped) {
-        // CEntity::m_nModelIndex is at offset 0x22 on GTA SA ARM32
-        uint16_t modelId = *(uint16_t*)((uintptr_t)ped + 0x22);
+static void LoadBadModelsList() {
+    EnsureDirExists(g_ExtraDir);
+    g_BadListPath = g_ExtraDir + "/bad_models.txt";
+
+    if (!FileExists(g_BadListPath)) {
+        FILE* f = fopen(g_BadListPath.c_str(), "w");
+        if (f) {
+            fprintf(f,
+                "# Auto-generated by PedRedirect v2.1 Crash-Guard\n"
+                "# Models listed here automatically fallback to default (e.g. wfybe)\n"
+            );
+            fclose(f);
+        }
+        // If an old configs/bad_models.txt exists, import it automatically
+        std::string legacyBad = g_ConfigDir + "/bad_models.txt";
+        if (FileExists(legacyBad)) {
+            ReadBadModelsFile(legacyBad);
+            for (const std::string& m : g_BadModels) {
+                FILE* fa = fopen(g_BadListPath.c_str(), "a");
+                if (fa) {
+                    std::string r = g_BadReasons.count(m) ? g_BadReasons[m] : "IMPORTED";
+                    fprintf(fa, "%s # %s\n", m.c_str(), r.c_str());
+                    fclose(fa);
+                }
+            }
+        }
+        return;
+    }
+
+    ReadBadModelsFile(g_BadListPath);
+}
+
+static uint16_t GetEntityModelId(void* entity) {
+    if (!entity) return 0;
+    return *(uint16_t*)((uintptr_t)entity + 0x22);
+}
+
+static std::string GetModelNameFromEntity(void* entity, bool isCutscene) {
+    if (entity) {
+        uint16_t modelId = GetEntityModelId(entity);
+        if (modelId == 0) return "player";
         if (modelId >= 290 && modelId <= 299) {
             int slot = (int)modelId - 289;
             if (!g_SpecialSlotToName[slot].empty()) return g_SpecialSlotToName[slot];
+            if (!g_LastSpecialModel.empty()) return g_LastSpecialModel;
+        }
+        if (modelId >= 300 && modelId <= 319) {
+            if (!g_LastCutsceneModel.empty()) return g_LastCutsceneModel;
         }
         auto it = g_PedIdToInfo.find((int)modelId);
         if (it != g_PedIdToInfo.end()) {
             return it->second.finalName;
         }
     }
+    if (isCutscene && !g_LastCutsceneModel.empty()) return g_LastCutsceneModel;
+    if (!g_LastSpecialModel.empty()) return g_LastSpecialModel;
     return g_LastRequestedModel;
 }
 
-// Helper: Serve fallback ImgEntry (default -> male01)
 static bool ServeFallbackDff(const std::string& origName, const std::string& logPrefix,
                              const std::string& hudReason, uint32_t& outOffset, uint32_t& outSize) {
+    if (!g_EnableMissingFallback) return false;
+
     if (!g_DefaultFallback.empty()) {
         auto fb = g_ImgDffMap.find(g_DefaultFallback);
         if (fb != g_ImgDffMap.end()) {
             outOffset = fb->second.packedOffset;
             outSize   = fb->second.streamingSize;
-            LogMissing("FB_" + origName, logPrefix + " -> Fallback loaded: " + g_DefaultFallback);
+            LogOnce("FB_" + origName, logPrefix + " -> Fallback loaded: " + g_DefaultFallback);
             ShowHudMsg(hudReason + ": " + origName + " -> " + g_DefaultFallback);
             return true;
         }
@@ -471,14 +661,80 @@ static bool ServeFallbackDff(const std::string& origName, const std::string& log
     if (em != g_ImgDffMap.end()) {
         outOffset = em->second.packedOffset;
         outSize   = em->second.streamingSize;
-        LogMissing("FB_" + origName, logPrefix + " -> Default '" + g_DefaultFallback + "' missing! Loaded emergency: male01");
+        LogOnce("FB_" + origName, logPrefix + " -> Default '" + g_DefaultFallback + "' missing! Loaded emergency: male01");
         ShowHudMsg(hudReason + ": " + origName + " -> male01");
         return true;
     }
 
-    LogMissing("FB_" + origName, logPrefix + " -> Default '" + g_DefaultFallback + "' also missing!");
+    LogOnce("FB_" + origName, logPrefix + " -> Default '" + g_DefaultFallback + "' also missing!");
     ShowHudMsg(hudReason + ": " + origName + " (No fallback!)");
     return false;
+}
+
+static void HandleCaughtModelCrash(const char* phase, bool fromSignal, uint32_t vbufBytes) {
+    std::string suspect = !g_CurrRenderModel.empty() ? g_CurrRenderModel
+                        : (!g_LastSpecialModel.empty() ? g_LastSpecialModel : g_LastRequestedModel);
+
+    uint32_t kb = vbufBytes / 1024u;
+    char detail[256];
+    if (fromSignal) {
+        snprintf(detail, sizeof(detail), "SIG%d_%s_ADDR:%p_VBUF:%uKB",
+            (int)g_CaughtSignal, phase, (void*)g_CaughtFaultAddr, kb);
+    } else {
+        snprintf(detail, sizeof(detail), "VBUF_OVERFLOW:%uKB", kb);
+    }
+
+    if (!suspect.empty() && !IsSafeFallbackName(suspect)) {
+        AddBadModel(suspect, detail, true);
+        char logBuf[512];
+        snprintf(logBuf, sizeof(logBuf),
+            "[CRASH SAVED] Model: '%s' (ID: %u) | Phase: %s | Reason: %s -> Blacklisted & Fallback: %s",
+            suspect.c_str(), (unsigned)g_CurrRenderModelId, phase, detail, g_DefaultFallback.c_str());
+        LogOnce("CRASH_" + suspect, logBuf);
+        ShowHudMsg("Crash Saved: " + suspect + " -> " + g_DefaultFallback);
+    } else {
+        char logBuf[512];
+        snprintf(logBuf, sizeof(logBuf),
+            "[CRASH SAVED] Protected/Fallback model '%s' (ID: %u) | Phase: %s | Reason: %s",
+            suspect.c_str(), (unsigned)g_CurrRenderModelId, phase, detail);
+        LogOnce("CRASH_FB_" + std::to_string(g_CurrRenderModelId), logBuf);
+        ShowHudMsg("Crash Saved! Heavy mesh (" + std::to_string(kb) + "KB)");
+    }
+}
+
+static void TryLiveSwapBadPed(void* ped) {
+    if (!g_EnableLiveSwap || g_InLiveSwap || !ped || !CPed_SetModelIndex || !RequestModel) return;
+
+    uint16_t modelId = GetEntityModelId(ped);
+    if (modelId == 0) return; // Never swap base CJ (ID 0)
+
+    int fbId = GetFallbackPedModelId();
+    if (fbId <= 0 || (int)modelId == fbId) return;
+
+    std::string modelName = GetModelNameFromEntity(ped, false);
+    if (!IsBadModel(modelName) || IsSafeFallbackName(modelName)) return;
+
+    g_InLiveSwap = true;
+
+    RequestModel(fbId, 0);
+    if (CStreaming_LoadAllRequestedModels) {
+        CStreaming_LoadAllRequestedModels(false);
+    }
+
+    CPed_SetModelIndex(ped, (unsigned int)fbId);
+
+    if (modelId >= 290 && modelId <= 299) {
+        int slot = (int)modelId - 289;
+        if (slot >= 1 && slot <= 10) {
+            g_SpecialSlotToName[slot] = g_DefaultFallback;
+        }
+    }
+
+    LogOnce("SWAP_" + modelName,
+        "[LIVE SWAP] Swapped crashed ped '" + modelName + "' (ID: " + std::to_string(modelId) +
+        ") -> " + g_DefaultFallback + " (ID: " + std::to_string(fbId) + ")");
+
+    g_InLiveSwap = false;
 }
 
 // --- HOOK 1: Index all valid .dff (with custom.img priority + DFF header validation) ---
@@ -541,12 +797,10 @@ DECL_HOOKv(LoadCdDirectory, const char* filename, int archiveId) {
             if (len > 4 && fname.compare(len - 4, 4, ".dff") == 0) {
                 std::string base = fname.substr(0, len - 4);
                 auto existing = g_ImgDffMap.find(base);
-                // Keep custom.img priority over cutscene.img / gta3.img
                 if (existing != g_ImgDffMap.end() && existing->second.isCustom && !isCustomImg) {
                     continue;
                 }
 
-                // Validate custom.img DFF RenderWare headers (corrupt / >65535 verts)
                 if (isCustomImg && g_EnableDffValidate && !IsSafeFallbackName(base)) {
                     std::string reason;
                     if (!ValidateDffHeader(fp, ent.offset, ent.streamingSize, reason)) {
@@ -587,9 +841,8 @@ DECL_HOOK(int, LoadPedObject, const char* line) {
     if (sscanf(line, " %d , %63[^, \t] , %63[^, \t] %n", &id, modelBuf, txdBuf, &consumed) >= 3 && id >= 0) {
         std::string origModel  = ToLower(modelBuf);
         std::string origTxd    = ToLower(txdBuf);
-        std::string finalModel = ResolveRedirect(origModel);
+        std::string finalModel = g_EnableRegularPedRedirect ? ResolveRedirect(origModel) : origModel;
 
-        // If target is already blacklisted in bad_models.txt, redirect straight to default fallback
         if (IsBadModel(finalModel) && !IsSafeFallbackName(finalModel)) {
             WriteLogRaw("[BAD PED REDIRECT] peds.ide " + origModel + " (" + finalModel + ") -> " + g_DefaultFallback);
             finalModel = g_DefaultFallback;
@@ -597,7 +850,6 @@ DECL_HOOK(int, LoadPedObject, const char* line) {
 
         std::string finalTxd = origTxd;
         bool replaced = (finalModel != origModel);
-
         if (replaced && origTxd == origModel) {
             finalTxd = finalModel;
         }
@@ -621,22 +873,23 @@ DECL_HOOKv(RequestSpecialModel, int slot, const char* name, int flags) {
     }
 
     std::string orig   = StripDff(name);
-    std::string target = ResolveRedirect(orig);
+    std::string target = g_EnableSpecialRedirect ? ResolveRedirect(orig) : orig;
 
-    // If blacklisted/bad model -> redirect immediately to default fallback!
     if (IsBadModel(target) && !IsSafeFallbackName(target)) {
         std::string reason = g_BadReasons.count(target) ? g_BadReasons[target] : "UNSAFE";
-        LogMissing("BAD_SP_" + target, "[BAD MODEL FALLBACK] Special " + orig + " -> " + target +
-                   " (" + reason + ") -> Loaded: " + g_DefaultFallback);
+        LogOnce("BAD_SP_" + target, "[BAD MODEL FALLBACK] Special " + orig + " -> " + target +
+                " (" + reason + ") -> Loaded: " + g_DefaultFallback);
         ShowHudMsg("Blocked: " + target + " -> " + g_DefaultFallback);
         target = g_DefaultFallback;
-    } else if (target != orig) {
+    } else if (target != orig && g_LogRedirects) {
         WriteLogRaw("[REDIRECT SPECIAL] " + orig + " -> " + target);
     }
 
-    if (slot >= 1 && slot <= 10) {
-        g_SpecialSlotToName[slot] = target;
+    int normSlot = (slot >= 290 && slot <= 299) ? (slot - 289) : slot;
+    if (normSlot >= 1 && normSlot <= 10) {
+        g_SpecialSlotToName[normSlot] = target;
     }
+    g_LastSpecialModel   = target;
     g_LastRequestedModel = target;
 
     g_CurrSpecialOrig   = orig;
@@ -653,15 +906,13 @@ DECL_HOOK(bool, DirectoryFindItem, void* self, const char* name, uint32_t& outOf
     if (name && ms_pExtraObjectsDir && self == *ms_pExtraObjectsDir) {
         std::string lowName = ToLower(name);
 
-        // Never touch .cut, .ifp, .txd, .dat files
         bool isNonDff = EndsWith(lowName, ".cut") || EndsWith(lowName, ".ifp") ||
                         EndsWith(lowName, ".txd") || EndsWith(lowName, ".dat");
 
         if (!isNonDff) {
             std::string cleanName = StripDff(lowName);
-            std::string target    = ResolveRedirect(cleanName);
+            std::string target    = g_EnableCutsceneRedirect ? ResolveRedirect(cleanName) : cleanName;
 
-            // 0. If target is blacklisted/unsafe -> immediately serve safe fallback!
             if (IsBadModel(target) && !IsSafeFallbackName(target)) {
                 std::string reason = g_BadReasons.count(target) ? g_BadReasons[target] : "UNSAFE";
                 return ServeFallbackDff(
@@ -673,24 +924,31 @@ DECL_HOOK(bool, DirectoryFindItem, void* self, const char* name, uint32_t& outOf
             }
 
             g_LastRequestedModel = target;
+            if (!g_CurrSpecialTarget.empty()) {
+                g_LastSpecialModel = target;
+            } else {
+                g_LastCutsceneModel = target;
+            }
 
-            // 1. If redirected (even if original exists in cutscene.img), serve target first!
             if (target != cleanName) {
                 auto it = g_ImgDffMap.find(target);
                 if (it != g_ImgDffMap.end()) {
                     outOffset = it->second.packedOffset;
                     outSize   = it->second.streamingSize;
-                    WriteLogRaw("[REDIRECT CUTSCENE] " + cleanName + " -> " + target);
+                    if (g_LogRedirects) {
+                        WriteLogRaw("[REDIRECT CUTSCENE] " + cleanName + " -> " + target);
+                    }
                     return true;
                 }
                 std::string targetDff = target + ".dff";
                 if (DirectoryFindItem(self, targetDff.c_str(), outOffset, outSize)) {
-                    WriteLogRaw("[REDIRECT CUTSCENE] " + cleanName + " -> " + target);
+                    if (g_LogRedirects) {
+                        WriteLogRaw("[REDIRECT CUTSCENE] " + cleanName + " -> " + target);
+                    }
                     return true;
                 }
             }
 
-            // 2. Try custom.img / indexed DFFs before vanilla cutscene.img
             auto itDirect = g_ImgDffMap.find(target);
             if (itDirect != g_ImgDffMap.end()) {
                 outOffset = itDirect->second.packedOffset;
@@ -698,12 +956,10 @@ DECL_HOOK(bool, DirectoryFindItem, void* self, const char* name, uint32_t& outOf
                 return true;
             }
 
-            // 3. Try original engine lookup
             if (DirectoryFindItem(self, name, outOffset, outSize)) {
                 return true;
             }
 
-            // 4. Missing -> Safe Fallback
             std::string logLine;
             if (!g_CurrSpecialOrig.empty() && g_CurrSpecialOrig != target) {
                 logLine = "[MISSING SPECIAL] Requested: " + g_CurrSpecialOrig +
@@ -719,8 +975,8 @@ DECL_HOOK(bool, DirectoryFindItem, void* self, const char* name, uint32_t& outOf
 }
 
 // --- HOOK 5: Missing or Blacklisted Regular Ped Log + Safe Fallback ---
-DECL_HOOKv(RequestModel, int modelId, int flags) {
-    if (!g_ImgDffMap.empty()) {
+static void HookOf_RequestModel(int modelId, int flags) {
+    if (!g_InLiveSwap && !g_ImgDffMap.empty()) {
         auto it = g_PedIdToInfo.find(modelId);
         if (it != g_PedIdToInfo.end()) {
             const PedInfo& info = it->second;
@@ -729,7 +985,7 @@ DECL_HOOKv(RequestModel, int modelId, int flags) {
             bool isMissing = (g_ImgDffMap.find(info.finalName) == g_ImgDffMap.end());
             bool isBad     = IsBadModel(info.finalName) && !IsSafeFallbackName(info.finalName);
 
-            if (isMissing || isBad) {
+            if ((isMissing && g_EnableMissingFallback) || isBad) {
                 std::string logLine = isBad ? "[BAD PED FALLBACK] " : "[MISSING PED] ";
                 if (g_LogPedIdeID) {
                     logLine += "ID: " + std::to_string(modelId) + " | ";
@@ -746,14 +1002,12 @@ DECL_HOOKv(RequestModel, int modelId, int flags) {
                     logLine += " (Not found/corrupt in any IMG)";
                 }
 
-                int fallbackId = -1;
-                auto fbIdIt = g_PedNameToId.find(g_DefaultFallback);
-                if (fbIdIt != g_PedNameToId.end() && g_ImgDffMap.find(g_DefaultFallback) != g_ImgDffMap.end()) {
-                    fallbackId = fbIdIt->second;
+                int fallbackId = GetFallbackPedModelId();
+                if (fallbackId >= 0) {
                     logLine += " -> Fallback ID: " + std::to_string(fallbackId) + " (" + g_DefaultFallback + ")";
                 }
 
-                LogMissing("PED_" + std::to_string(modelId), logLine);
+                LogOnce("PED_" + std::to_string(modelId), logLine);
                 ShowHudMsg(std::string(isBad ? "Blocked: " : "Missing: ") + info.finalName + " -> " + g_DefaultFallback);
 
                 if (fallbackId >= 0 && fallbackId != modelId) {
@@ -766,93 +1020,212 @@ DECL_HOOKv(RequestModel, int modelId, int flags) {
     RequestModel(modelId, flags);
 }
 
-// --- HOOK 6: CPed::Render (Track active ped model + skip already-blacklisted peds cleanly) ---
+// --- POD Crash-Guarded Trampolines (ZERO C++ objects on sigsetjmp stack frame!) ---
+static bool GuardedCallVoid1(void (*fn)(void*), void* arg) {
+    if (!g_EnableCrashCatcher || g_JumpDepth >= MAX_JUMP_DEPTH) {
+        fn(arg);
+        return true;
+    }
+    EnsureSignalHandlerInstalled();
+    int idx = (int)g_JumpDepth;
+    g_GuardTid = GetCurrentTid();
+    if (sigsetjmp(g_JumpStack[idx], 1) == 0) {
+        g_JumpDepth = idx + 1;
+        fn(arg);
+        g_JumpDepth = idx;
+        return true;
+    } else {
+        g_JumpDepth = idx;
+        return false;
+    }
+}
+
+static bool GuardedCallOglInst(
+    void* (*fn)(void*, void*, void**, void*, int, void*),
+    void* a1, void* a2, void** a3, void* a4, int a5, void* a6,
+    void** outRet
+) {
+    if (!g_EnableCrashCatcher || g_JumpDepth >= MAX_JUMP_DEPTH) {
+        *outRet = fn(a1, a2, a3, a4, a5, a6);
+        return true;
+    }
+    EnsureSignalHandlerInstalled();
+    int idx = (int)g_JumpDepth;
+    g_GuardTid = GetCurrentTid();
+    if (sigsetjmp(g_JumpStack[idx], 1) == 0) {
+        g_JumpDepth = idx + 1;
+        *outRet = fn(a1, a2, a3, a4, a5, a6);
+        g_JumpDepth = idx;
+        return true;
+    } else {
+        g_JumpDepth = idx;
+        *outRet = nullptr;
+        return false;
+    }
+}
+
+// --- HOOK 6: CPed::Render (Protected with SIGSEGV Crash-Catcher) ---
 DECL_HOOKv(PedRender, void* ped) {
     std::string prevModel = g_CurrRenderModel;
-    std::string pedModel  = GetModelNameFromPed(ped);
+    uint16_t    prevId    = g_CurrRenderModelId;
 
-    if (g_EnableVBufGuard && IsBadModel(pedModel) && !IsSafeFallbackName(pedModel)) {
+    uint16_t    pedId    = GetEntityModelId(ped);
+    std::string pedModel = GetModelNameFromEntity(ped, false);
+
+    if ((g_EnableVBufGuard || g_EnableCrashCatcher) && pedId != 0 &&
+        IsBadModel(pedModel) && !IsSafeFallbackName(pedModel)) {
         return;
     }
 
-    g_CurrRenderModel = pedModel;
+    g_CurrRenderModel   = pedModel;
+    g_CurrRenderModelId = pedId;
+    g_LastVBufAttempt   = 0;
     g_InPedRender++;
-    PedRender(ped);
+
+    bool ok = GuardedCallVoid1(PedRender, ped);
+
     g_InPedRender--;
-    g_CurrRenderModel = prevModel;
+    if (!ok) {
+        HandleCaughtModelCrash("PED_RENDER", true, g_LastVBufAttempt);
+    }
+
+    g_CurrRenderModel   = prevModel;
+    g_CurrRenderModelId = prevId;
 }
 
-// --- HOOK 7: _rxOpenGLInstance (Abort mesh instancing cleanly if VBuf overflow was blocked) ---
+// --- HOOK 7: CCutsceneObject::Render (Protected with SIGSEGV Crash-Catcher) ---
+DECL_HOOKv(CutsceneRender, void* obj) {
+    std::string prevModel = g_CurrRenderModel;
+    uint16_t    prevId    = g_CurrRenderModelId;
+
+    uint16_t    objId    = GetEntityModelId(obj);
+    std::string objModel = GetModelNameFromEntity(obj, true);
+
+    if ((g_EnableVBufGuard || g_EnableCrashCatcher) && IsBadModel(objModel) && !IsSafeFallbackName(objModel)) {
+        return;
+    }
+
+    g_CurrRenderModel   = objModel;
+    g_CurrRenderModelId = objId;
+    g_LastVBufAttempt   = 0;
+    g_InCutsceneRender++;
+
+    bool ok = GuardedCallVoid1(CutsceneRender, obj);
+
+    g_InCutsceneRender--;
+    if (!ok) {
+        HandleCaughtModelCrash("CUTSCENE_RENDER", true, g_LastVBufAttempt);
+    }
+
+    g_CurrRenderModel   = prevModel;
+    g_CurrRenderModelId = prevId;
+}
+
+// --- HOOK 8: _rxOpenGLInstance (Strictly scoped to Peds & Cutscenes; never blocks world/map!) ---
 DECL_HOOK(void*, RxOpenGLInstance, void* object, void* instanceObject, void** repEntry,
           void* meshHeader, int instanceD3D9, void* callback) {
+    bool isGuardedEntity = (g_InPedRender > 0 || g_InCutsceneRender > 0);
+    if (!isGuardedEntity) {
+        return RxOpenGLInstance(object, instanceObject, repEntry, meshHeader, instanceD3D9, callback);
+    }
+
     g_InOpenGLInstance++;
-    bool prevHit        = g_VBufOverflowHit;
-    uint32_t prevBytes  = g_VBufOverflowBytes;
+    bool     prevHit   = g_VBufOverflowHit;
+    uint32_t prevBytes = g_VBufOverflowBytes;
     g_VBufOverflowHit   = false;
     g_VBufOverflowBytes = 0;
 
-    void* ret = RxOpenGLInstance(object, instanceObject, repEntry, meshHeader, instanceD3D9, callback);
+    void* ret = nullptr;
+    bool ok = true;
 
-    bool hitNow       = g_VBufOverflowHit;
+    if (g_EnableCrashCatcher) {
+        ok = GuardedCallOglInst(RxOpenGLInstance, object, instanceObject, repEntry, meshHeader, instanceD3D9, callback, &ret);
+    } else {
+        ret = RxOpenGLInstance(object, instanceObject, repEntry, meshHeader, instanceD3D9, callback);
+    }
+
+    bool     hitNow   = g_VBufOverflowHit;
     uint32_t hitBytes = g_VBufOverflowBytes;
     g_VBufOverflowHit   = prevHit;
     g_VBufOverflowBytes = prevBytes;
     g_InOpenGLInstance--;
 
+    if (!ok) {
+        if (repEntry) *repEntry = nullptr;
+        HandleCaughtModelCrash("OPENGL_INSTANCE", true, g_LastVBufAttempt);
+        return nullptr;
+    }
+
     if (hitNow) {
         if (repEntry) *repEntry = nullptr;
-
-        uint32_t kb = hitBytes / 1024u;
-        std::string suspect = !g_CurrRenderModel.empty() ? g_CurrRenderModel : g_LastRequestedModel;
-        std::string reason  = "VBUF_OVERFLOW:" + std::to_string(kb) + "KB";
-
-        if (!suspect.empty() && !IsSafeFallbackName(suspect)) {
-            AddBadModel(suspect, reason, true);
-            LogMissing("VBUF_" + suspect,
-                "[VBUF GUARD] Blocked crash on '" + suspect + "' (VBuf: " + std::to_string(kb) +
-                " KB > Limit: " + std::to_string(g_MaxVBufKB) + " KB) -> Blacklisted to " + g_DefaultFallback);
-            ShowHudMsg("Crash Blocked: " + suspect + " (" + std::to_string(kb) + "KB) -> " + g_DefaultFallback);
-        } else {
-            LogMissing("VBUF_UNK_" + std::to_string(kb),
-                "[VBUF GUARD] Blocked heavy mesh crash (VBuf: " + std::to_string(kb) +
-                " KB > Limit: " + std::to_string(g_MaxVBufKB) + " KB)");
-            ShowHudMsg("Crash Blocked! Heavy mesh (" + std::to_string(kb) + "KB)");
-        }
+        HandleCaughtModelCrash("VBUF_LIMIT", false, hitBytes);
         return nullptr;
     }
 
     return ret;
 }
 
-// --- HOOK 8: RQVertexBuffer::Update (Stop SIGSEGV memcpy BEFORE RenderQueue overflows!) ---
+// --- HOOK 9: RQVertexBuffer::Update (Ped/Cutscene ONLY + Protects HD CJ player.img!) ---
 DECL_HOOKv(RQVertexBufferUpdate, void* self, const void* data, unsigned int size) {
-    if (g_EnableVBufGuard && g_InOpenGLInstance > 0) {
-        uint32_t maxBytes = g_MaxVBufKB * 1024u;
-        if (size > maxBytes) {
-            g_VBufOverflowHit   = true;
-            g_VBufOverflowBytes = (uint32_t)size;
-            return; // Prevent SIGSEGV memcpy overflow!
+    if (g_InPedRender > 0 || g_InCutsceneRender > 0) {
+        g_LastVBufAttempt = (uint32_t)size;
+        bool isBaseCJ = (g_CurrRenderModelId == 0 && g_InPedRender > 0);
+        if (g_EnableVBufGuard && !(g_SkipPlayerCJGuard && isBaseCJ)) {
+            uint32_t maxBytes = g_MaxVBufKB * 1024u;
+            if (size > maxBytes) {
+                g_VBufOverflowHit   = true;
+                g_VBufOverflowBytes = (uint32_t)size;
+                return;
+            }
         }
     }
     RQVertexBufferUpdate(self, data, size);
 }
 
-// --- Entry Point ---
-extern "C" void OnModLoad() {
-    g_ConfigDir   = aml->GetConfigPath();
-    g_LogFilePath = g_ConfigDir + "/missing_models.log";
+// --- HOOK 10 & 11: Live Model Swap for NPC Peds & Player ---
+DECL_HOOKv(PedProcessControl, void* ped) {
+    TryLiveSwapBadPed(ped);
+    PedProcessControl(ped);
+}
 
+DECL_HOOKv(PlayerProcessControl, void* playerPed) {
+    TryLiveSwapBadPed(playerPed);
+    PlayerProcessControl(playerPed);
+}
+
+// --- AML Lifecycle ---
+extern "C" void OnAllModsLoaded() {
+    EnsureSignalHandlerInstalled();
+}
+
+extern "C" void OnModLoad() {
+    g_ConfigDir = aml->GetConfigPath();
+    while (!g_ConfigDir.empty() && (g_ConfigDir.back() == '/' || g_ConfigDir.back() == '\\')) {
+        g_ConfigDir.pop_back();
+    }
+
+    // 1. Load INI from configs/PedRedirect.ini (so SubFolder name is read first)
     LoadIniSettings();
+
+    // 2. Setup clean subfolder configs/ARYANY/ for logs & generated txt files
+    g_ExtraDir    = g_ConfigDir + "/" + g_SubFolderName;
+    EnsureDirExists(g_ExtraDir);
+    g_LogFilePath = g_ExtraDir + "/missing_models.log";
+
+    // 3. Load ped_redirect.txt (checks configs/ARYANY/ first, then configs/) & bad_models.txt
     LoadRedirectList();
     LoadBadModelsList();
 
-    if (g_EnableMissingLog) {
+    if (g_EnableLogging) {
         FILE* f = fopen(g_LogFilePath.c_str(), "w");
         if (f) {
-            fprintf(f, "=== PedRedirect v1.6 (Cutscene + GPU Crash-Guard) Log ===\n");
-            fprintf(f, "Rules: %zu | Default: %s | Blacklisted: %zu | VBufGuard: %d (%u KB) | DffVal: %d\n",
-                g_RedirectMap.size(), g_DefaultFallback.c_str(), g_BadModels.size(),
-                g_EnableVBufGuard ? 1 : 0, g_MaxVBufKB, g_EnableDffValidate ? 1 : 0);
+            fprintf(f, "=== PedRedirect v2.1 (Clean ARYANY Folder + Universal Crash-Guard) Log ===\n");
+            fprintf(f, "RedirectFile: %s | Rules: %zu | Default: %s | Blacklisted: %zu\n",
+                g_RedirectPath.c_str(), g_RedirectMap.size(), g_DefaultFallback.c_str(), g_BadModels.size());
+            fprintf(f, "VBufGuard: %d (%u KB, SkipCJ:%d) | CrashCatch: %d | LiveSwap: %d | DffVal: %d | HudMsg: %d\n",
+                g_EnableVBufGuard ? 1 : 0, g_MaxVBufKB, g_SkipPlayerCJGuard ? 1 : 0,
+                g_EnableCrashCatcher ? 1 : 0, g_EnableLiveSwap ? 1 : 0,
+                g_EnableDffValidate ? 1 : 0, g_EnableHudMessages ? 1 : 0);
             fflush(f);
             fclose(f);
         }
@@ -866,6 +1239,11 @@ extern "C" void OnModLoad() {
 
     SET_TO(ms_pExtraObjectsDir, aml->GetSym(hGTASA, "_ZN10CStreaming19ms_pExtraObjectsDirE"));
     SET_TO(StorageRootBuffer,   aml->GetSym(hGTASA, "StorageRootBuffer"));
+    SET_TO(CStreaming_LoadAllRequestedModels, aml->GetSym(hGTASA, "_ZN10CStreaming22LoadAllRequestedModelsEb"));
+    SET_TO(CPed_SetModelIndex,  aml->GetSym(hGTASA, "_ZN4CPed13SetModelIndexEj"));
+    if (!CPed_SetModelIndex) {
+        SET_TO(CPed_SetModelIndex, aml->GetSym(hGTASA, "_ZN7CEntity13SetModelIndexEj"));
+    }
 
     uintptr_t symHud = aml->GetSym(hGTASA, "_ZN4CHud14SetHelpMessageEPKcPtbbbj");
     if (!symHud) symHud = aml->GetSym(hGTASA, "_ZN4CHud14SetHelpMessageEPKcPtbbb");
@@ -880,8 +1258,11 @@ extern "C" void OnModLoad() {
     if (!symFindItem) symFindItem = aml->GetSym(hGTASA, "_ZN10CDirectory8FindItemEPKcRjS2_");
 
     uintptr_t symPedRender = aml->GetSym(hGTASA, "_ZN4CPed6RenderEv");
+    uintptr_t symCutRender = aml->GetSym(hGTASA, "_ZN15CCutsceneObject6RenderEv");
     uintptr_t symOglInst   = aml->GetSym(hGTASA, "_Z17_rxOpenGLInstancePvS_PP10RwResEntryP12RpMeshHeaderiPFiS_P24RxOpenGLMeshInstanceDataiiE");
     uintptr_t symVBufUpd   = aml->GetSym(hGTASA, "_ZN14RQVertexBuffer6UpdateEPKvj");
+    uintptr_t symPedProc   = aml->GetSym(hGTASA, "_ZN4CPed14ProcessControlEv");
+    uintptr_t symPlyProc   = aml->GetSym(hGTASA, "_ZN10CPlayerPed14ProcessControlEv");
 
     if (symLoadCd)   HOOK(LoadCdDirectory,     symLoadCd);
     if (symLoadPed)  HOOK(LoadPedObject,       symLoadPed);
@@ -889,19 +1270,26 @@ extern "C" void OnModLoad() {
     if (symFindItem) HOOK(DirectoryFindItem,   symFindItem);
     if (symReqModel) HOOK(RequestModel,        symReqModel);
 
-    if (g_EnableVBufGuard) {
+    if (g_EnableVBufGuard || g_EnableCrashCatcher) {
         if (symPedRender) HOOK(PedRender,            symPedRender);
+        if (symCutRender) HOOK(CutsceneRender,       symCutRender);
         if (symOglInst)   HOOK(RxOpenGLInstance,     symOglInst);
         if (symVBufUpd)   HOOK(RQVertexBufferUpdate, symVBufUpd);
     }
 
-    char status[320];
+    if (g_EnableLiveSwap) {
+        if (symPedProc) HOOK(PedProcessControl,    symPedProc);
+        if (symPlyProc) HOOK(PlayerProcessControl, symPlyProc);
+    }
+
+    char status[384];
     snprintf(status, sizeof(status),
-        "[HOOKS] LoadCd:%d LoadPed:%d ReqSpec:%d FindItem:%d ReqModel:%d PedRnd:%d OglInst:%d VBufUpd:%d ExtraDir:%d RootBuf:%d HudMsg:%d",
+        "[HOOKS] LoadCd:%d LoadPed:%d ReqSpec:%d FindItem:%d ReqModel:%d PedRnd:%d CutRnd:%d OglInst:%d VBufUpd:%d PedProc:%d PlyProc:%d SetMdl:%d LoadAll:%d HudMsg:%d",
         symLoadCd != 0, symLoadPed != 0, symReqSpec != 0,
         symFindItem != 0, symReqModel != 0,
-        symPedRender != 0, symOglInst != 0, symVBufUpd != 0,
-        ms_pExtraObjectsDir != nullptr, StorageRootBuffer != nullptr,
+        symPedRender != 0, symCutRender != 0, symOglInst != 0, symVBufUpd != 0,
+        symPedProc != 0, symPlyProc != 0,
+        CPed_SetModelIndex != nullptr, CStreaming_LoadAllRequestedModels != nullptr,
         Hud_SetHelpMessage != nullptr);
     WriteLogRaw(status);
 }
