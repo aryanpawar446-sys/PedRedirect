@@ -11,7 +11,7 @@
 #include <unordered_set>
 #include <dirent.h>
 
-MYMOD(net.aryan.pedredirect, PedRedirect, 1.4, Aryan)
+MYMOD(net.aryan.pedredirect, PedRedirect, 1.5, Aryan)
 NEEDGAME(com.rockstargames.gtasa)
 
 // --- Settings ---
@@ -28,6 +28,7 @@ static std::vector<std::string> g_BaseDirs;
 struct ImgEntry {
     uint32_t packedOffset;
     uint16_t streamingSize;
+    bool     isCustom;
 };
 
 struct PedInfo {
@@ -55,6 +56,11 @@ static std::string ToLower(std::string s) {
     return s;
 }
 
+static bool EndsWith(const std::string& s, const char* suffix) {
+    size_t slen = strlen(suffix);
+    return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
+}
+
 static std::string StripDff(std::string s) {
     s = ToLower(s);
     if (s.size() > 4 && s.compare(s.size() - 4, 4, ".dff") == 0) {
@@ -69,6 +75,18 @@ static std::string Trim(const std::string& s) {
     size_t end = s.size();
     while (end > start && std::isspace((unsigned char)s[end - 1])) end--;
     return s.substr(start, end - start);
+}
+
+// Follow chained redirects safely (e.g. cs_hern -> cshernandez -> aa10)
+static std::string ResolveRedirect(const std::string& name) {
+    if (!g_EnableRedirect) return name;
+    std::string cur = name;
+    for (int hop = 0; hop < 5; ++hop) {
+        auto it = g_RedirectMap.find(cur);
+        if (it == g_RedirectMap.end() || it->second == cur) break;
+        cur = it->second;
+    }
+    return cur;
 }
 
 static void WriteLogRaw(const std::string& line) {
@@ -99,7 +117,6 @@ static void ShowHudMsg(const std::string& msg) {
     Hud_SetHelpMessage("PR_MSG", u16, true, false, false, 0);
 }
 
-// Case-insensitive path resolver for Android storage
 static FILE* OpenCaseInsensitive(const std::string& baseDir, const std::string& relPath) {
     std::string full = baseDir + "/" + relPath;
     FILE* fp = fopen(full.c_str(), "rb");
@@ -138,11 +155,8 @@ static FILE* OpenCaseInsensitive(const std::string& baseDir, const std::string& 
 
 static void BuildBaseDirs() {
     g_BaseDirs.clear();
-
-    // Primary unprotected game files directory
     g_BaseDirs.push_back("/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/files");
 
-    // Derive .../files from .../configs dynamically
     std::string cfg = g_ConfigDir;
     while (!cfg.empty() && (cfg.back() == '/' || cfg.back() == '\\')) cfg.pop_back();
     size_t lastSlash = cfg.find_last_of('/');
@@ -210,9 +224,6 @@ static void LoadRedirectList() {
             fprintf(f,
                 "default=babu\n"
                 "# Format: original_model=replacement_model (lowercase)\n"
-                "# Example:\n"
-                "# bbthin=bfyri\n"
-                "# smoke=bmybe\n"
             );
             fclose(f);
         }
@@ -239,7 +250,7 @@ static void LoadRedirectList() {
     fclose(f);
 }
 
-// --- HOOK 1: Index all valid (non-corrupt) .dff from every loaded .img ---
+// --- HOOK 1: Index all valid .dff (with custom.img priority) ---
 #pragma pack(push, 1)
 struct RawImgHeader {
     char magic[4];
@@ -263,6 +274,9 @@ DECL_HOOKv(LoadCdDirectory, const char* filename, int archiveId) {
     for (char& c : rel) if (c == '\\') c = '/';
     while (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
 
+    std::string lowRel = ToLower(rel);
+    bool isCustomImg = (lowRel.find("custom.img") != std::string::npos);
+
     FILE* fp = fopen(rel.c_str(), "rb");
     if (!fp) {
         for (const std::string& base : g_BaseDirs) {
@@ -283,16 +297,22 @@ DECL_HOOKv(LoadCdDirectory, const char* filename, int archiveId) {
         RawDirEntry ent;
         for (uint32_t i = 0; i < hdr.count; ++i) {
             if (fread(&ent, 1, sizeof(ent), fp) != sizeof(ent)) break;
-            if (ent.streamingSize == 0) continue; // Skip empty/corrupt DFF
+            if (ent.streamingSize == 0) continue;
 
             ent.name[23] = '\0';
             std::string fname = ToLower(ent.name);
             size_t len = fname.size();
             if (len > 4 && fname.compare(len - 4, 4, ".dff") == 0) {
                 std::string base = fname.substr(0, len - 4);
+                auto existing = g_ImgDffMap.find(base);
+                // Keep custom.img priority over cutscene.img / gta3.img
+                if (existing != g_ImgDffMap.end() && existing->second.isCustom && !isCustomImg) {
+                    continue;
+                }
                 ImgEntry ie;
-                ie.packedOffset = (ent.offset & 0x00FFFFFFu) | (((uint32_t)archiveId & 0xFFu) << 24);
+                ie.packedOffset  = (ent.offset & 0x00FFFFFFu) | (((uint32_t)archiveId & 0xFFu) << 24);
                 ie.streamingSize = ent.streamingSize;
+                ie.isCustom      = isCustomImg;
                 g_ImgDffMap[base] = ie;
                 added++;
             }
@@ -314,17 +334,12 @@ DECL_HOOK(int, LoadPedObject, const char* line) {
     if (sscanf(line, " %d , %63[^, \t] , %63[^, \t] %n", &id, modelBuf, txdBuf, &consumed) >= 3 && id >= 0) {
         std::string origModel = ToLower(modelBuf);
         std::string origTxd   = ToLower(txdBuf);
-        std::string finalModel = origModel;
+        std::string finalModel = ResolveRedirect(origModel);
         std::string finalTxd   = origTxd;
-        bool replaced = false;
+        bool replaced = (finalModel != origModel);
 
-        if (g_EnableRedirect) {
-            auto it = g_RedirectMap.find(origModel);
-            if (it != g_RedirectMap.end()) {
-                finalModel = it->second;
-                if (origTxd == origModel) finalTxd = it->second;
-                replaced = true;
-            }
+        if (replaced && origTxd == origModel) {
+            finalTxd = finalModel;
         }
 
         g_PedIdToInfo[id] = { origModel, finalModel };
@@ -338,22 +353,18 @@ DECL_HOOK(int, LoadPedObject, const char* line) {
     return LoadPedObject(line);
 }
 
-// --- HOOK 3: Special Characters Redirect ---
+// --- HOOK 3: Special & Cutscene Characters Redirect (Chained) ---
 DECL_HOOKv(RequestSpecialModel, int slot, const char* name, int flags) {
     if (!name) {
         RequestSpecialModel(slot, name, flags);
         return;
     }
 
-    std::string orig = StripDff(name);
-    std::string target = orig;
+    std::string orig   = StripDff(name);
+    std::string target = ResolveRedirect(orig);
 
-    if (g_EnableRedirect) {
-        auto it = g_RedirectMap.find(orig);
-        if (it != g_RedirectMap.end()) {
-            target = it->second;
-            WriteLogRaw("[REDIRECT SPECIAL] " + orig + " -> " + target);
-        }
+    if (target != orig) {
+        WriteLogRaw("[REDIRECT SPECIAL] " + orig + " -> " + target);
     }
 
     g_CurrSpecialOrig   = orig;
@@ -365,56 +376,87 @@ DECL_HOOKv(RequestSpecialModel, int slot, const char* name, int flags) {
     g_CurrSpecialTarget.clear();
 }
 
-// --- HOOK 4: Bridge Special -> Regular IMG + Default Fallback + HUD Alert ---
+// --- HOOK 4: Cutscene-Ready DirectoryFindItem (Redirect-First + Fallback) ---
 DECL_HOOK(bool, DirectoryFindItem, void* self, const char* name, uint32_t& outOffset, uint32_t& outSize) {
-    if (DirectoryFindItem(self, name, outOffset, outSize)) {
-        return true;
-    }
-
     if (name && ms_pExtraObjectsDir && self == *ms_pExtraObjectsDir) {
-        std::string cleanName = StripDff(name);
-        auto it = g_ImgDffMap.find(cleanName);
-        if (it != g_ImgDffMap.end()) {
-            outOffset = it->second.packedOffset;
-            outSize   = it->second.streamingSize;
-            return true;
-        }
+        std::string lowName = ToLower(name);
 
-        std::string logLine;
-        if (!g_CurrSpecialOrig.empty() && g_CurrSpecialOrig != cleanName) {
-            logLine = "[MISSING SPECIAL] Requested: " + g_CurrSpecialOrig +
-                      " -> Redirected: " + cleanName + " (Not found/corrupt)";
-        } else {
-            logLine = "[MISSING SPECIAL] Requested: " + cleanName + " (Not found/corrupt)";
-        }
+        // Never touch .cut, .ifp, .txd, .dat files
+        bool isNonDff = EndsWith(lowName, ".cut") || EndsWith(lowName, ".ifp") ||
+                        EndsWith(lowName, ".txd") || EndsWith(lowName, ".dat");
 
-        if (!g_DefaultFallback.empty()) {
-            auto fb = g_ImgDffMap.find(g_DefaultFallback);
-            if (fb != g_ImgDffMap.end()) {
-                outOffset = fb->second.packedOffset;
-                outSize   = fb->second.streamingSize;
-                LogMissing("SP_" + cleanName, logLine + " -> Fallback loaded: " + g_DefaultFallback);
-                ShowHudMsg("Missing: " + cleanName + " -> Loaded: " + g_DefaultFallback);
+        if (!isNonDff) {
+            std::string cleanName = StripDff(lowName);
+            std::string target    = ResolveRedirect(cleanName);
+
+            // 1. If redirected (even if original exists in cutscene.img), serve target first!
+            if (target != cleanName) {
+                auto it = g_ImgDffMap.find(target);
+                if (it != g_ImgDffMap.end()) {
+                    outOffset = it->second.packedOffset;
+                    outSize   = it->second.streamingSize;
+                    WriteLogRaw("[REDIRECT CUTSCENE] " + cleanName + " -> " + target);
+                    return true;
+                }
+                std::string targetDff = target + ".dff";
+                if (DirectoryFindItem(self, targetDff.c_str(), outOffset, outSize)) {
+                    WriteLogRaw("[REDIRECT CUTSCENE] " + cleanName + " -> " + target);
+                    return true;
+                }
+            }
+
+            // 2. Try custom.img / indexed DFFs before vanilla cutscene.img
+            auto itDirect = g_ImgDffMap.find(target);
+            if (itDirect != g_ImgDffMap.end()) {
+                outOffset = itDirect->second.packedOffset;
+                outSize   = itDirect->second.streamingSize;
                 return true;
             }
-        }
 
-        auto em = g_ImgDffMap.find("male01");
-        if (em != g_ImgDffMap.end()) {
-            outOffset = em->second.packedOffset;
-            outSize   = em->second.streamingSize;
-            LogMissing("SP_" + cleanName, logLine + " -> Default '" + g_DefaultFallback + "' missing! Loaded emergency: male01");
-            ShowHudMsg("Missing: " + cleanName + " -> Loaded: male01");
-            return true;
-        }
+            // 3. Try original engine lookup
+            if (DirectoryFindItem(self, name, outOffset, outSize)) {
+                return true;
+            }
 
-        LogMissing("SP_" + cleanName, logLine + " -> Default '" + g_DefaultFallback + "' also missing!");
-        ShowHudMsg("Missing: " + cleanName + " (No fallback!)");
+            // 4. Missing -> Safe Fallback
+            std::string logLine;
+            if (!g_CurrSpecialOrig.empty() && g_CurrSpecialOrig != target) {
+                logLine = "[MISSING SPECIAL] Requested: " + g_CurrSpecialOrig +
+                          " -> Redirected: " + target + " (Not found/corrupt)";
+            } else {
+                logLine = "[MISSING SPECIAL] Requested: " + cleanName + " (Not found/corrupt)";
+            }
+
+            if (!g_DefaultFallback.empty()) {
+                auto fb = g_ImgDffMap.find(g_DefaultFallback);
+                if (fb != g_ImgDffMap.end()) {
+                    outOffset = fb->second.packedOffset;
+                    outSize   = fb->second.streamingSize;
+                    LogMissing("SP_" + cleanName, logLine + " -> Fallback loaded: " + g_DefaultFallback);
+                    ShowHudMsg("Missing: " + cleanName + " -> Loaded: " + g_DefaultFallback);
+                    return true;
+                }
+            }
+
+            auto em = g_ImgDffMap.find("male01");
+            if (em != g_ImgDffMap.end()) {
+                outOffset = em->second.packedOffset;
+                outSize   = em->second.streamingSize;
+                LogMissing("SP_" + cleanName, logLine + " -> Default '" + g_DefaultFallback + "' missing! Loaded emergency: male01");
+                ShowHudMsg("Missing: " + cleanName + " -> Loaded: male01");
+                return true;
+            }
+
+            LogMissing("SP_" + cleanName, logLine + " -> Default '" + g_DefaultFallback + "' also missing!");
+            ShowHudMsg("Missing: " + cleanName + " (No fallback!)");
+            return false;
+        }
     }
-    return false;
+
+    return DirectoryFindItem(self, name, outOffset, outSize);
 }
 
-// --- HOOK 5: Missing Regular Ped Log + Safe Fallback + HUD Alert ---
+// --- HOOK 5: Missing Regular Ped Log + Safe Fallback ---
 DECL_HOOKv(RequestModel, int modelId, int flags) {
     if (!g_ImgDffMap.empty()) {
         auto it = g_PedIdToInfo.find(modelId);
@@ -463,7 +505,7 @@ extern "C" void OnModLoad() {
     if (g_EnableMissingLog) {
         FILE* f = fopen(g_LogFilePath.c_str(), "w");
         if (f) {
-            fprintf(f, "=== PedRedirect v1.4 Log ===\n");
+            fprintf(f, "=== PedRedirect v1.5 (Cutscene Ready) Log ===\n");
             fprintf(f, "Rules loaded: %zu | Default fallback: %s\n", g_RedirectMap.size(), g_DefaultFallback.c_str());
             fflush(f);
             fclose(f);
