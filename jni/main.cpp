@@ -532,6 +532,9 @@ DECL_HOOK(bool, DirectoryFindItem, void* self, const char* name, uint32_t& outO,
         std::string ln = ToLower(name);
         if (!EndsWith(ln, ".cut") && !EndsWith(ln, ".ifp") && !EndsWith(ln, ".txd") && !EndsWith(ln, ".dat")) {
             std::string cn = StripDff(ln), tgt = g_EnableCutsceneRedirect ? ResolveRedirect(cn) : cn;
+            bool badName = cn.empty();
+            for (unsigned char c : cn) { if (c < 32u || c >= 127u) { badName = true; break; } }
+            if (badName) return ServeFallbackDff("invalid_name", "[GARBAGE NAME BLOCKED]", "Blocked", outO, outS);
             if (IsBadModel(tgt) && !IsSafeFallbackName(tgt)) return ServeFallbackDff(tgt, "[BAD MODEL] " + tgt, "Blocked", outO, outS);
             if (g_CurrSpecialTarget.empty()) g_LastCutsceneModel = tgt;
             auto serve = [&](const std::string& k) -> int {
