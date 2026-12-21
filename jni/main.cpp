@@ -179,26 +179,58 @@ static bool ValidateDffAndCheckSkin(FILE* fp, uint32_t offSec, uint16_t szSec, b
     if (!fp || szSec == 0) { outReason = "EMPTY_ENTRY"; return false; }
     uint64_t baseOff = (uint64_t)offSec * 2048ULL, endOff = baseOff + (uint64_t)szSec * 2048ULL;
     if (endOff > 0x7FFFFFFFULL || fseek(fp, (long)baseOff, SEEK_SET) != 0) return true;
-    uint32_t hdr[3] = {0, 0, 0};
-    if (fread(hdr, 4, 3, fp) != 3) { outReason = "CORRUPT_EOF"; return false; }
-    if (hdr[0] != 0x10u) { outReason = "CORRUPT_HEADER"; return false; }
+    uint32_t h[3] = {0, 0, 0};
+    if (fread(h, 4, 3, fp) != 3) { outReason = "CORRUPT_EOF"; return false; }
+    if (h[0] != 0x10u) { outReason = "CORRUPT_HEADER"; return false; }
     if (!checkSkin) return true;
     outHasSkin = false;
-    uint64_t scanLen = (uint64_t)szSec * 2048ULL; if (scanLen > 65536ULL) scanLen = 65536ULL;
-    std::vector<uint8_t> buf((size_t)scanLen);
-    if (fseek(fp, (long)baseOff, SEEK_SET) == 0) {
-        size_t got = fread(buf.data(), 1, buf.size(), fp);
-        for (size_t i = 0; i + 12 <= got; i += 4) {
-            uint32_t id = *(uint32_t*)(buf.data() + i);
-            if (id == 0x0000011Eu || id == 0x00000116u) {
-                uint32_t ver = *(uint32_t*)(buf.data() + i + 8);
-                if ((ver & 0xFFFF0000u) == 0x18030000u || (ver & 0xFFFF0000u) == 0x14000000u || ver == 0x1803FFFFu) { outHasSkin = true; break; }
+    uint64_t clumpEnd = baseOff + 12ULL + (uint64_t)h[1];
+    if (clumpEnd > endOff) clumpEnd = endOff;
+    uint64_t pos = baseOff + 12ULL;
+    while (pos + 12ULL <= clumpEnd) {
+        if (fseek(fp, (long)pos, SEEK_SET) != 0) break;
+        uint32_t ch[3] = {0, 0, 0};
+        if (fread(ch, 4, 3, fp) != 3) break;
+        uint64_t cnext = pos + 12ULL + (uint64_t)ch[1];
+        if (ch[0] == 0x1Au) {
+            uint64_t gp = pos + 12ULL, gend = (cnext <= clumpEnd ? cnext : clumpEnd);
+            while (gp + 12ULL <= gend) {
+                if (fseek(fp, (long)gp, SEEK_SET) != 0) break;
+                uint32_t gh[3] = {0, 0, 0};
+                if (fread(gh, 4, 3, fp) != 3) break;
+                uint64_t gnext = gp + 12ULL + (uint64_t)gh[1];
+                if (gh[0] == 0x0Fu) {
+                    uint64_t ep = gp + 12ULL, eend = (gnext <= gend ? gnext : gend);
+                    while (ep + 12ULL <= eend) {
+                        if (fseek(fp, (long)ep, SEEK_SET) != 0) break;
+                        uint32_t eh[3] = {0, 0, 0};
+                        if (fread(eh, 4, 3, fp) != 3) break;
+                        uint64_t enext = ep + 12ULL + (uint64_t)eh[1];
+                        if (eh[0] == 0x03u) {
+                            uint64_t xp = ep + 12ULL, xend = (enext <= eend ? enext : eend);
+                            while (xp + 12ULL <= xend) {
+                                if (fseek(fp, (long)xp, SEEK_SET) != 0) break;
+                                uint32_t xh[3] = {0, 0, 0};
+                                if (fread(xh, 4, 3, fp) != 3) break;
+                                uint64_t xnext = xp + 12ULL + (uint64_t)xh[1];
+                                if (xh[0] == 0x0116u) { outHasSkin = true; return true; }
+                                if (xnext <= xp || xnext > xend) break;
+                                xp = xnext;
+                            }
+                        }
+                        if (enext <= ep || enext > eend) break;
+                        ep = enext;
+                    }
+                }
+                if (gnext <= gp || gnext > gend) break;
+                gp = gnext;
             }
         }
+        if (cnext <= pos || cnext > clumpEnd) break;
+        pos = cnext;
     }
     return true;
 }
-
 static FILE* OpenCaseInsensitive(const std::string& baseDir, const std::string& rel) {
     FILE* fp = fopen((baseDir + "/" + rel).c_str(), "rb"); if (fp) return fp;
     fp = fopen((baseDir + "/" + ToLower(rel)).c_str(), "rb"); if (fp) return fp;
@@ -434,7 +466,7 @@ DECL_HOOKv(LoadCdDirectory, const char* filename, int archiveId) {
     LoadCdDirectory(filename, archiveId);
     if (!filename) return; if (g_BaseDirs.empty()) BuildBaseDirs();
     std::string rel = filename; for (char& c : rel) if (c == '\\') c = '/'; while (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
-    bool isCustom = (ToLower(rel).find("custom.img") != std::string::npos);
+    bool isCustom = (ToLower(rel).find("custom.img") != std::string::npos); bool isCutImg = (ToLower(rel).find("cutscene.img") != std::string::npos);
     FILE* fp = fopen(rel.c_str(), "rb");
     if (!fp) for (const auto& b : g_BaseDirs) if ((fp = OpenCaseInsensitive(b, rel))) break;
     if (!fp) return;
@@ -448,7 +480,7 @@ DECL_HOOKv(LoadCdDirectory, const char* filename, int archiveId) {
                 std::string base = fn.substr(0, fn.size() - 4);
                 auto ex = g_ImgDffMap.find(base); if (ex != g_ImgDffMap.end() && ex->second.isCustom && !isCustom) continue;
                 bool hasSkin = true;
-                if (isCustom && (g_EnableDffValidate || g_EnableNonPedGuard) && !IsSafeFallbackName(base)) {
+                if ((isCustom || isCutImg) && (g_EnableDffValidate || g_EnableNonPedGuard) && !IsSafeFallbackName(base)) {
                     std::string rs;
                     if (!ValidateDffAndCheckSkin(fp, e.offset, e.streamingSize, g_EnableNonPedGuard, hasSkin, rs)) { AddBadModel(base, rs, false); continue; }
                 }
@@ -482,7 +514,7 @@ DECL_HOOKv(RequestSpecialModel, int slot, const char* name, int flags) {
     if (IsBadModel(tgt) && !IsSafeFallbackName(tgt)) tgt = g_DefaultFallback;
     if (g_EnableNonPedGuard && !isCs && !IsSafeFallbackName(tgt)) {
         auto it = g_ImgDffMap.find(tgt);
-        if (it != g_ImgDffMap.end() && it->second.isCustom && !it->second.hasPedSkin) {
+        if (it != g_ImgDffMap.end() && !it->second.hasPedSkin) {
             LogOnce("NONPED_SP_" + tgt, "[NON-PED DFF BLOCKED] '" + tgt + "' -> " + g_DefaultFallback);
             ShowHudMsg("Warning: Non-Ped DFF '" + tgt + "' -> " + g_DefaultFallback);
             tgt = g_DefaultFallback;
@@ -504,7 +536,7 @@ DECL_HOOK(bool, DirectoryFindItem, void* self, const char* name, uint32_t& outO,
             if (g_CurrSpecialTarget.empty()) g_LastCutsceneModel = tgt;
             auto serve = [&](const std::string& k) -> int {
                 auto it = g_ImgDffMap.find(k); if (it == g_ImgDffMap.end()) return 0;
-                if (g_EnableNonPedGuard && !g_CurrSpecialIsCutscene && !g_CurrSpecialTarget.empty() && it->second.isCustom && !it->second.hasPedSkin && !IsSafeFallbackName(k)) {
+                if (g_EnableNonPedGuard && !g_CurrSpecialIsCutscene && !g_CurrSpecialTarget.empty() && !it->second.hasPedSkin && !IsSafeFallbackName(k)) {
                     ServeFallbackDff(k, "[NON-PED DFF] " + k, "Non-Ped DFF", outO, outS); return 2;
                 }
                 outO = it->second.packedOffset; outS = it->second.streamingSize; return 1;
@@ -525,7 +557,7 @@ static void HookOf_RequestModel(int id, int flags) {
         if (it != g_PedIdToInfo.end() && !IsReservedPedSlot(id, it->second.origName)) {
             auto img = g_ImgDffMap.find(it->second.finalName);
             bool miss = (img == g_ImgDffMap.end()), bad = IsBadModel(it->second.finalName) && !IsSafeFallbackName(it->second.finalName);
-            bool nonPed = (g_EnableNonPedGuard && !miss && img->second.isCustom && !img->second.hasPedSkin && !IsSafeFallbackName(it->second.finalName));
+            bool nonPed = (g_EnableNonPedGuard && !miss && !img->second.hasPedSkin && !IsSafeFallbackName(it->second.finalName));
             if ((miss && g_EnableMissingFallback) || bad || nonPed) {
                 if (nonPed) { LogOnce("NONPED_REG_" + it->second.finalName, "[NON-PED DFF BLOCKED] " + it->second.finalName); ShowHudMsg("Warning: Non-Ped '" + it->second.finalName + "' -> " + g_DefaultFallback); }
                 int fb = GetFallbackPedModelId(); if (fb >= 0 && fb != id) { RequestModel(fb, flags); return; }
