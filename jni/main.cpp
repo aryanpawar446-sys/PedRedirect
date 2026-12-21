@@ -17,7 +17,7 @@
 #include <unordered_set>
 #include <dirent.h>
 
-MYMOD(net.aryan.pedredirect, PedRedirect, 2.9, Aryan)
+MYMOD(net.aryan.pedredirect, PedRedirect, 2.9.1, Aryan)
 NEEDGAME(com.rockstargames.gtasa)
 
 static bool        g_EnableRedirect           = true;
@@ -109,12 +109,12 @@ static void InstallSignalHandlerOnce() {
     if (sigaction(SIGSEGV, &sa, &oldSegv) == 0 && oldSegv.sa_sigaction != PedCrashSignalHandler) g_PrevSigSegv = oldSegv;
     if (sigaction(SIGBUS,  &sa, &oldBus)  == 0 && oldBus.sa_sigaction  != PedCrashSignalHandler) g_PrevSigBus  = oldBus;
     g_SigInstalled = true;
-    WriteLogRaw("[SIGGUARD] SIGSEGV/SIGBUS crash-catcher armed (v2.9)");
+    WriteLogRaw("[SIGGUARD] SIGSEGV/SIGBUS crash-catcher armed (v2.9.1)");
 }
 
 static std::string ToLower(std::string s) { for (char& c : s) c = (char)std::tolower((unsigned char)c); return s; }
 static bool EndsWith(const std::string& s, const char* suf) { size_t n = strlen(suf); return s.size() >= n && s.compare(s.size() - n, n, suf) == 0; }
-static std::string StripDff(std::string s) { s = ToLower(s); return (s.size() > 4 && s.compare(s.size() - 4, 4, ".dff") == 0) ? s.substr(0, s.size() - 4) : s; }
+static std::string StripDff(std::string s) { std::string o; for (unsigned char c : s) { if (c < 32 || c > 126) break; if (std::isalnum(c) || c == '_' || c == '-' || c == '.') o.push_back((char)std::tolower(c)); else break; if (o.size() >= 23) break; } return (o.size() > 4 && o.compare(o.size() - 4, 4, ".dff") == 0) ? o.substr(0, o.size() - 4) : o; }
 static std::string Trim(const std::string& s) {
     size_t a = 0, b = s.size();
     while (a < b && std::isspace((unsigned char)s[a])) a++;
@@ -286,7 +286,7 @@ static void PreloadPedsIdeFallback() {
 
 static void WriteFullIni(const std::string& p) {
     FILE* f = fopen(p.c_str(), "w"); if (!f) return;
-    fprintf(f, "# PedRedirect v2.9\n[General]\nEnableRedirect = %d\nEnableRegularPedRedirect = %d\nEnableSpecialRedirect = %d\nEnableCutsceneRedirect = %d\nEnableMissingFallback = %d\nSubFolder = %s\n\n[CrashGuard]\nEnableCrashCatcher = %d\nEnableVBufGuard = %d\nMaxVBufKB = %u\nSafeVBufCap = %d\nSkipPlayerCJGuard = %d\nEnableDffValidate = %d\nEnableNonPedGuard = %d\nEnableAutoBlacklist = %d\nEnableLiveSwap = %d\n\n[Logging]\nEnableLogging = %d\nLogPedIdeID = %d\nLogRedirects = %d\nLogSpecialRequests = %d\nLogVBufAboveKB = %u\nEnableHudMessages = %d\n",
+    fprintf(f, "# PedRedirect v2.9.1\n[General]\nEnableRedirect = %d\nEnableRegularPedRedirect = %d\nEnableSpecialRedirect = %d\nEnableCutsceneRedirect = %d\nEnableMissingFallback = %d\nSubFolder = %s\n\n[CrashGuard]\nEnableCrashCatcher = %d\nEnableVBufGuard = %d\nMaxVBufKB = %u\nSafeVBufCap = %d\nSkipPlayerCJGuard = %d\nEnableDffValidate = %d\nEnableNonPedGuard = %d\nEnableAutoBlacklist = %d\nEnableLiveSwap = %d\n\n[Logging]\nEnableLogging = %d\nLogPedIdeID = %d\nLogRedirects = %d\nLogSpecialRequests = %d\nLogVBufAboveKB = %u\nEnableHudMessages = %d\n",
         g_EnableRedirect, g_EnableRegularPedRedirect, g_EnableSpecialRedirect, g_EnableCutsceneRedirect, g_EnableMissingFallback, g_SubFolderName.c_str(),
         g_EnableCrashCatcher, g_EnableVBufGuard, g_MaxVBufKB, g_SafeVBufCap, g_SkipPlayerCJGuard, g_EnableDffValidate, g_EnableNonPedGuard, g_EnableAutoBlacklist, g_EnableLiveSwap,
         g_EnableLogging, g_LogPedIdeID, g_LogRedirects, g_LogSpecialRequests, g_LogVBufAboveKB, g_EnableHudMessages);
@@ -347,7 +347,7 @@ static void LoadRedirectList() {
 static void LoadBadModelsList() {
     EnsureDirExists(g_ExtraDir); g_BadListPath = g_ExtraDir + "/bad_models.txt";
     FILE* f = fopen(g_BadListPath.c_str(), "r");
-    if (!f) { f = fopen(g_BadListPath.c_str(), "w"); if (f) { fprintf(f, "# PedRedirect v2.9 Crash-Guard\n"); fclose(f); } return; }
+    if (!f) { f = fopen(g_BadListPath.c_str(), "w"); if (f) { fprintf(f, "# PedRedirect v2.9.1 Crash-Guard\n"); fclose(f); } return; }
     char buf[256];
     while (fgets(buf, sizeof(buf), f)) {
         std::string l = Trim(buf); if (l.empty() || l[0] == '#' || l[0] == ';') continue;
@@ -522,7 +522,7 @@ DECL_HOOKv(RequestSpecialModel, int slot, const char* name, int flags) {
     }
     if (isCs) { int c = slot - 300; if (c >= 0 && c < 24) g_CutsceneSlotToName[c] = tgt; g_LastCutsceneModel = tgt; }
     else { int s = (slot >= 290 && slot <= 299) ? (slot - 289) : slot; if (s >= 1 && s <= 10) g_SpecialSlotToName[s] = tgt; g_LastSpecialModel = tgt; }
-    g_CurrSpecialOrig = orig; g_CurrSpecialTarget = tgt; g_CurrSpecialIsCutscene = isCs;
+    if (g_LogSpecialRequests && !isCs) WriteLogRaw("[LOAD SPECIAL] " + orig + " -> " + tgt); g_CurrSpecialOrig = orig; g_CurrSpecialTarget = tgt; g_CurrSpecialIsCutscene = isCs;
     RequestSpecialModel(slot, isCs ? name : tgt.c_str(), flags);
     g_CurrSpecialOrig.clear(); g_CurrSpecialTarget.clear(); g_CurrSpecialIsCutscene = false;
 }
@@ -560,7 +560,7 @@ static void HookOf_RequestModel(int id, int flags) {
         if (it != g_PedIdToInfo.end() && !IsReservedPedSlot(id, it->second.origName)) {
             auto img = g_ImgDffMap.find(it->second.finalName);
             bool miss = (img == g_ImgDffMap.end()), bad = IsBadModel(it->second.finalName) && !IsSafeFallbackName(it->second.finalName);
-            bool nonPed = (g_EnableNonPedGuard && !miss && !img->second.hasPedSkin && !IsSafeFallbackName(it->second.finalName));
+            bool nonPed = false;
             if ((miss && g_EnableMissingFallback) || bad || nonPed) {
                 if (nonPed) { LogOnce("NONPED_REG_" + it->second.finalName, "[NON-PED DFF BLOCKED] " + it->second.finalName); ShowHudMsg("Warning: Non-Ped '" + it->second.finalName + "' -> " + g_DefaultFallback); }
                 int fb = GetFallbackPedModelId(); if (fb >= 0 && fb != id) { RequestModel(fb, flags); return; }
@@ -638,7 +638,7 @@ extern "C" void OnModLoad() {
     g_ConfigDir = aml->GetConfigPath(); while (!g_ConfigDir.empty() && (g_ConfigDir.back() == '/' || g_ConfigDir.back() == '\\')) g_ConfigDir.pop_back();
     LoadIniSettings(); g_ExtraDir = g_ConfigDir + "/" + g_SubFolderName; EnsureDirExists(g_ExtraDir); g_LogFilePath = g_ExtraDir + "/missing_models.log";
     LoadRedirectList(); LoadBadModelsList();
-    if (g_EnableLogging) { FILE* f = fopen(g_LogFilePath.c_str(), "w"); if (f) { fprintf(f, "=== PedRedirect v2.9 (NonPedGuard:%d | VBuf:%uKB | SafeCap:%d) ===\n", g_EnableNonPedGuard, g_MaxVBufKB, g_SafeVBufCap); fclose(f); } }
+    if (g_EnableLogging) { FILE* f = fopen(g_LogFilePath.c_str(), "w"); if (f) { fprintf(f, "=== PedRedirect v2.9.1 (NonPedGuard:%d | VBuf:%uKB | SafeCap:%d) ===\n", g_EnableNonPedGuard, g_MaxVBufKB, g_SafeVBufCap); fclose(f); } }
     void* h = aml->GetLibHandle("libGTASA.so"); if (!h) return;
     SET_TO(ms_pExtraObjectsDir, aml->GetSym(h, "_ZN10CStreaming19ms_pExtraObjectsDirE"));
     SET_TO(StorageRootBuffer, aml->GetSym(h, "StorageRootBuffer"));
